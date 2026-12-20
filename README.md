@@ -19,10 +19,6 @@ Salons, messages privés, appels et partage d'écran, chiffrés de bout en bout.
 
 </div>
 
-> [!WARNING]
-> Projet expérimental : son chiffrement n'a pas été vérifié par des experts indépendants.
-> Ne comptez pas dessus si votre sécurité en dépend.
-
 ## Aperçu
 
 | Votre statut | Le profil d'un contact |
