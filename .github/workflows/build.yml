@@ -2,7 +2,7 @@ name: Compilation
 
 on:
   push:
-    branches: [main, windows-linux]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Bibliothèques Linux
         if: runner.os == 'Linux'
@@ -32,7 +32,7 @@ jobs:
       - name: Rust
         run: rustup update stable && rustup default stable
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -62,6 +62,7 @@ jobs:
           $p = Start-Process .\target\release\voile.exe -ArgumentList '--screenshot','capture.png' -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "L'app ne s'est pas fermée" }
           if (-not (Test-Path capture.png)) { throw "Pas de capture (code $($p.ExitCode))" }
+          Copy-Item target\release\voile.exe voile.exe
 
       - name: Préparer le paquet (Linux)
         if: runner.os == 'Linux'
@@ -71,14 +72,14 @@ jobs:
           cp docs/icone.png paquet/voile/voile.png
           tar -C paquet -czf voile-linux-x86_64.tar.gz voile
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: voile-${{ runner.os }}
           path: |
-            target/release/voile.exe
+            voile.exe
             voile-linux-x86_64.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: capture-${{ runner.os }}

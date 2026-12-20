@@ -8,7 +8,7 @@
 
 Salons, messages privés, appels et partage d'écran, chiffrés de bout en bout.
 
-![macOS 11+](https://img.shields.io/badge/macOS-11%2B-1E1F22)
+![macOS, Windows et Linux](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-1E1F22)
 ![Rust](https://img.shields.io/badge/Rust-2021-6A5AE0)
 ![Chiffrement hybride post-quantique](https://img.shields.io/badge/chiffrement-hybride%20post--quantique-23A55A)
 ![Statut expérimental](https://img.shields.io/badge/statut-exp%C3%A9rimental-F0B232)
@@ -26,7 +26,7 @@ Voile n'a pas de serveur à lui. **Les messages vont d'un ordinateur à l'autre,
 
 | | Messagerie avec serveur central | Voile |
 |---|---|---|
-| **Votre identité** | Un compte, souvent lié à un e-mail ou un numéro | Une clé créée sur votre Mac |
+| **Votre identité** | Un compte, souvent lié à un e-mail ou un numéro | Une clé créée sur votre ordinateur |
 | **Vos messages** | Enregistrés sur des serveurs | Chez vous et chez vos destinataires |
 | **Mot de passe oublié** | L'entreprise vous aide | Personne ne peut vous aider |
 
@@ -34,7 +34,7 @@ Voile n'a pas de serveur à lui. **Les messages vont d'un ordinateur à l'autre,
 
 ### 1. Votre identité est une clé
 
-Au premier lancement, votre Mac crée une **clé secrète**, qui ne le quitte jamais. Il en tire un **code ami**, que vous pouvez donner.
+Au premier lancement, votre ordinateur crée une **clé secrète**, qui ne le quitte jamais. Il en tire un **code ami**, que vous pouvez donner.
 
 - Le **code ami** ressemble à une adresse : il sert à vous trouver et à vérifier que c'est bien vous.
 - La **clé secrète** ressemble à votre signature : elle seule permet de parler en votre nom.
@@ -48,7 +48,7 @@ il transporte des données illisibles, et votre ami ne voit pas votre adresse IP
 
 ```mermaid
 flowchart LR
-    A["Votre Mac<br/>chiffre"] -->|"données illisibles"| R["Relais<br/>transporte"] -->|"données illisibles"| B["Mac de votre ami<br/>déchiffre"]
+    A["Votre ordinateur<br/>chiffre"] -->|"données illisibles"| R["Relais<br/>transporte"] -->|"données illisibles"| B["Ordinateur de votre ami<br/>déchiffre"]
 ```
 
 Avant le premier message, les deux ordinateurs se prouvent leur identité, puis fabriquent ensemble une clé que le relais ne peut pas connaître.
@@ -96,12 +96,12 @@ Les algorithmes utilisés sont des standards reconnus.
 
 | Ce qui est protégé | Niveau | Pourquoi |
 |---|:---:|---|
-| Le contenu des messages et des appels | 🟢 Fort | Chiffré de votre Mac à celui du destinataire, sans option pour le désactiver |
+| Le contenu des messages et des appels | 🟢 Fort | Chiffré de votre ordinateur à celui du destinataire, sans option pour le désactiver |
 | L'identité de vos contacts | 🟢 Fort | Forte une fois le numéro de sécurité comparé |
 | Les données sur votre disque | 🟢 Fort | Coffre chiffré, aussi solide que votre phrase secrète |
 | Votre adresse IP face à vos contacts | 🟢 Fort | Cachée par défaut, si vous gardez ce réglage |
 | Qui parle à qui, et quand | 🟠 Partiel | Le relais le voit, mais pas le contenu |
-| Un Mac déjà piraté | 🔴 Aucun | Un logiciel espion voit la même chose que vous |
+| Un ordinateur déjà piraté | 🔴 Aucun | Un logiciel espion voit la même chose que vous |
 
 ### Qui peut voir quoi ?
 
@@ -122,7 +122,7 @@ Les algorithmes utilisés sont des standards reconnus.
 | **Quelqu'un intercepte la connexion** | Il n'obtient que des données illisibles. |
 | **Quelqu'un se fait passer pour votre ami** | Le code ami contient l'empreinte de ses clés. Si elles ne correspondent pas, la connexion est refusée. |
 | **On vous donne un faux code ami** | Voile ne peut pas le deviner. Comparer le **numéro de sécurité** de vive voix le révèle. |
-| **On vole votre Mac éteint ou verrouillé dans Voile** | Le coffre est chiffré. Chaque essai de phrase secrète est volontairement lent. |
+| **On vole votre ordinateur éteint ou verrouillé dans Voile** | Le coffre est chiffré. Chaque essai de phrase secrète est volontairement lent. |
 | **On vole votre clé secrète** | On peut se faire passer pour vous et ouvrir les enveloppes pour absents interceptées. Les discussions en direct déjà passées restent illisibles. |
 | **Un ordinateur quantique apparaît** | Chaque protection combine un algorithme classique et un algorithme conçu pour y résister. |
 | **Quelqu'un vous harcèle** | Bloquez-le : ses connexions sont refusées et ses messages masqués. |
@@ -169,6 +169,20 @@ sequenceDiagram
 - **Un port peut être ouvert.** L'option « Accepter aussi les connexions par adresse », active par défaut, écoute sur toutes les interfaces réseau.
 - **L'historique n'est pas gardé par défaut.** Les messages disparaissent à la fermeture, y compris ceux qui attendaient encore de partir.
 
+### Selon votre système
+
+| | macOS | Windows | Linux |
+|---|:---:|:---:|:---:|
+| Messages, groupes et chiffrement | ✅ | ✅ | ✅ |
+| Verrouillage automatique | ✅ | ✅ | 🟠 ¹ |
+| Fenêtre masquée dans les captures d'écran | ✅ | ✅ | ❌ |
+| Fichiers reçus marqués « venus d'Internet » | ✅ | ✅ | ❌ ² |
+
+¹ Voile compte le temps sans action dans sa propre fenêtre, pas sur tout l'ordinateur. Si la fenêtre est cachée, le verrouillage peut attendre votre retour.<br>
+² Les fichiers sont enregistrés sans droit d'exécution.
+
+La version Mac est la plus éprouvée. Sur Windows et Linux, les appels, la caméra et le partage d'écran n'ont pas encore été essayés sur de vraies machines.
+
 ### Les bons réflexes
 
 1. Choisissez une phrase secrète longue, que vous n'utilisez nulle part ailleurs.
@@ -178,7 +192,7 @@ sequenceDiagram
 
 ### Utiliser Tor
 
-1. Lancez Tor sur votre Mac.
+1. Lancez Tor sur votre ordinateur.
 2. Dans **Réglages**, indiquez le proxy `127.0.0.1:9050`.
 3. Échangez des adresses `.onion:port` au lieu des codes amis.
 
@@ -231,13 +245,34 @@ Pour un simple essai, choisissez **Session éphémère** : rien n'est enregistr�
 
 ### Ce qu'il faut
 
-- Un Mac avec macOS 11 ou plus récent
-- Environ 2 Go d'espace libre, ou 6 Go pour créer l'installateur
-- **Les outils en ligne de commande d'Apple :**
+- Environ 2 Go d'espace libre, ou 6 Go pour créer l'installateur Mac
+- [Git](https://git-scm.com/downloads)
+- Les outils de votre système :
 
-  ```bash
-  xcode-select --install
-  ```
+<details>
+<summary><b>macOS</b> (11 ou plus récent)</summary>
+
+```bash
+xcode-select --install
+```
+
+</details>
+
+<details>
+<summary><b>Windows</b> (10 ou 11, 64 bits)</summary>
+
+Installez les [Build Tools for Visual Studio](https://visualstudio.microsoft.com/fr/visual-cpp-build-tools/) en cochant **Développement Desktop en C++**.
+
+</details>
+
+<details>
+<summary><b>Linux</b> (Ubuntu 24.04 ou équivalent)</summary>
+
+```bash
+sudo apt-get install build-essential pkg-config libclang-dev libasound2-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libegl-dev libgbm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxkbcommon-dev libxkbcommon-x11-0
+```
+
+</details>
 
 - **Rust 1.91 ou plus récent**, à installer depuis [rustup.rs](https://rustup.rs). S'il est déjà installé, mettez-le à jour :
 
@@ -261,10 +296,10 @@ cd voile
 cargo run --release
 ```
 
-La première compilation télécharge les bibliothèques et prend de une à plusieurs minutes selon le Mac. Les suivantes sont bien plus rapides.
-Le programme est créé ici : `target/release/voile`.
+La première compilation télécharge les bibliothèques et prend de une à plusieurs minutes selon l'ordinateur. Les suivantes sont bien plus rapides.
+Le programme est créé ici : `target/release/voile` (`voile.exe` sous Windows). Il fonctionne seul, sans installation.
 
-### 3. Créer l'application et l'installateur (facultatif)
+### 3. Créer l'installateur Mac (facultatif)
 
 Cette étape fabrique une vraie application Mac, pour les puces Apple et Intel. Ajoutez d'abord les deux cibles Rust :
 
@@ -291,6 +326,11 @@ Puis lancez la fabrication :
 
 Ouvrez `Voile.dmg` et glissez Voile dans **Applications**.
 
+### Versions compilées par GitHub
+
+À chaque modification de la branche principale, GitHub compile et teste Voile sur Windows et Linux.
+Les programmes se téléchargent dans l'onglet **Actions** : ouvrez la dernière compilation, puis **Artifacts**. Il faut être connecté à GitHub.
+
 ### En cas de problème
 
 | Message | Solution |
@@ -300,6 +340,7 @@ Ouvrez `Voile.dmg` et glissez Voile dans **Applications**.
 | `No module named 'PIL'` | Pillow manque : reprenez l'étape 3. |
 | `externally-managed-environment` | Votre Python vient de Homebrew. Lancez `python3 -m venv .venv && source .venv/bin/activate && pip install pillow`, puis relancez la fabrication dans le même Terminal. |
 | macOS bloque l'application sur un autre Mac | Elle n'est pas signée avec un compte développeur Apple. Autorisez-la dans **Réglages Système › Confidentialité et sécurité**. |
+| Windows affiche « Windows a protégé votre ordinateur » | Le programme n'est pas signé. Si vous lui faites confiance, cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. |
 
 Pour libérer l'espace pris par la compilation : `cargo clean`.
 
