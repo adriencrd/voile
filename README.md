@@ -13,7 +13,7 @@ Salons, messages privés, appels et partage d'écran, chiffrés de bout en bout.
 ![Chiffrement hybride post-quantique](https://img.shields.io/badge/chiffrement-hybride%20post--quantique-23A55A)
 ![Statut expérimental](https://img.shields.io/badge/statut-exp%C3%A9rimental-F0B232)
 
-[Comment ça marche](#comment-ça-marche) · [Est-ce sécurisé ?](#est-ce-vraiment-sécurisé-) · [Aperçu](#aperçu) · [Démarrer](#démarrer) · [Développement](#développement)
+[Comment ça marche](#comment-ça-marche) · [Est-ce sécurisé ?](#est-ce-vraiment-sécurisé-) · [Aperçu](#aperçu) · [Démarrer](#démarrer) · [Compiler](#compiler-voile) · [Développement](#développement)
 
 <img src="docs/captures/salon.png" width="900" alt="Un salon de Voile : espaces à gauche, conversation au centre, membres à droite">
 
@@ -208,14 +208,9 @@ Pour être joignable, il vous faut votre propre service onion, à configurer dan
 
 ## Démarrer
 
-### 1. Compiler
+### 1. Installer Voile
 
-Il faut macOS 11 ou plus récent, [Rust](https://rustup.rs) et les outils Xcode (`xcode-select --install`).
-Depuis le dossier du projet :
-
-```bash
-cargo run --release
-```
+Suivez les étapes de [Compiler Voile](#compiler-voile), puis ouvrez l'application.
 
 ### 2. Créer votre identité
 
@@ -231,6 +226,82 @@ Pour un simple essai, choisissez **Session éphémère** : rien n'est enregistr�
 1. Cliquez sur votre nom, en bas à gauche, puis sur **Copier mon code ami** et envoyez-le à votre ami.
 2. Votre ami le colle dans **Amis › Ajouter un ami**. Voile vous connecte, même derrière une box Internet.
 3. Comparez votre **numéro de sécurité** de vive voix. S'il est identique, personne ne s'est interposé.
+
+## Compiler Voile
+
+### Ce qu'il faut
+
+- Un Mac avec macOS 11 ou plus récent
+- Environ 2 Go d'espace libre, ou 6 Go pour créer l'installateur
+- **Les outils en ligne de commande d'Apple :**
+
+  ```bash
+  xcode-select --install
+  ```
+
+- **Rust 1.91 ou plus récent**, à installer depuis [rustup.rs](https://rustup.rs). S'il est déjà installé, mettez-le à jour :
+
+  ```bash
+  rustup update stable
+  ```
+
+### 1. Récupérer le code
+
+```bash
+git clone https://github.com/adriencrd/voile.git
+```
+
+```bash
+cd voile
+```
+
+### 2. Compiler et lancer
+
+```bash
+cargo run --release
+```
+
+La première compilation télécharge les bibliothèques et prend de une à plusieurs minutes selon le Mac. Les suivantes sont bien plus rapides.
+Le programme est créé ici : `target/release/voile`.
+
+### 3. Créer l'application et l'installateur (facultatif)
+
+Cette étape fabrique une vraie application Mac, pour les puces Apple et Intel. Ajoutez d'abord les deux cibles Rust :
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+Installez Pillow, qui sert à dessiner l'icône :
+
+```bash
+python3 -m pip install --user pillow
+```
+
+Puis lancez la fabrication :
+
+```bash
+./packaging/make-dmg.sh
+```
+
+| Résultat | Emplacement |
+|---|---|
+| L'application | `dist/Voile.app` |
+| L'installateur | `dist/Voile.dmg` |
+
+Ouvrez `Voile.dmg` et glissez Voile dans **Applications**.
+
+### En cas de problème
+
+| Message | Solution |
+|---|---|
+| `cargo: command not found` | Fermez puis rouvrez le Terminal après avoir installé Rust. |
+| `requires rustc 1.91 or newer` | Lancez `rustup update stable`. |
+| `No module named 'PIL'` | Pillow manque : reprenez l'étape 3. |
+| `externally-managed-environment` | Votre Python vient de Homebrew. Lancez `python3 -m venv .venv && source .venv/bin/activate && pip install pillow`, puis relancez la fabrication dans le même Terminal. |
+| macOS bloque l'application sur un autre Mac | Elle n'est pas signée avec un compte développeur Apple. Autorisez-la dans **Réglages Système › Confidentialité et sécurité**. |
+
+Pour libérer l'espace pris par la compilation : `cargo clean`.
 
 ## Développement
 
@@ -257,15 +328,6 @@ flowchart TD
 | Lancer les tests | `cargo test` |
 | Lancer aussi ceux qui demandent Internet | `cargo test -- --include-ignored` |
 | Prendre une capture de démonstration | `cargo run -- --screenshot capture.png` |
-| Créer l'installateur | `./packaging/make-dmg.sh` |
-
-L'installateur demande Python 3 avec Pillow, et les deux cibles Rust :
-
-```bash
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-```
-
-Il est créé dans `dist/Voile.dmg`. Il n'est pas signé avec un compte développeur Apple : macOS affichera un avertissement sur les autres Mac.
 
 ### Héberger une boîte aux lettres
 

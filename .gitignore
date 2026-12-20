@@ -1,6 +1,7 @@
 /target/
 /dist/
 /shots/
+/.venv/
 .DS_Store
 
 # Données personnelles : jamais dans le dépôt
