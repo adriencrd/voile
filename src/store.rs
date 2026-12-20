@@ -124,6 +124,9 @@ pub struct Settings {
     /// Verrouiller le coffre après tant de minutes d'inactivité de l'ordinateur (0 = jamais).
     #[serde(default = "default_lock")]
     pub auto_lock_min: u32,
+    /// Mode anonyme : tout passe par Tor (activé par défaut).
+    #[serde(default = "yes")]
+    pub tor: bool,
     /// Empêcher les captures et partages d'écran de voir la fenêtre.
     #[serde(default = "yes")]
     pub screen_protect: bool,
@@ -157,6 +160,7 @@ impl Default for Settings {
             hide_ip: true,
             auto_lock_min: default_lock(),
             screen_protect: true,
+            tor: true,
         }
     }
 }
@@ -211,6 +215,11 @@ pub fn vault_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Voile")
         .join("vault.bin")
+}
+
+/// Données de Tor : annuaire du réseau et relais d'entrée choisis (jamais les clés).
+pub fn tor_dir() -> PathBuf {
+    vault_path().with_file_name("tor")
 }
 
 pub fn vault_exists() -> bool {
@@ -268,4 +277,5 @@ pub fn wipe() {
         let _ = std::fs::write(&path, noise);
         let _ = std::fs::remove_file(&path);
     }
+    let _ = std::fs::remove_dir_all(tor_dir());
 }

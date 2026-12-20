@@ -8,7 +8,8 @@ use crate::pq;
 use crate::media;
 use crate::audio::{Player, Recorder};
 use crate::store::Attachment;
-use crate::net::{Net, NetEvent, Post, Wire};
+use crate::net::{Net, NetEvent, Post, Routes, Wire};
+use crate::tor::{TorDir, TorStatus};
 use crate::video::{self, VideoSender};
 use crate::store::{self, Channel, Contact, Message, Profile, Settings, Space};
 use base64::Engine;
@@ -104,12 +105,6 @@ pub fn random_pseudonym() -> String {
         NAMES[b[0] as usize % NAMES.len()],
         crypto::hex(&b[1..]).to_uppercase()
     )
-}
-
-fn local_ip() -> Option<String> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?; // aucun paquet n'est envoyé
-    Some(s.local_addr().ok()?.ip().to_string())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,9 +294,15 @@ impl Session {
         let listen = p.settings.listen.then_some(p.settings.port);
         let ident_for_kem = ident.clone();
         let mb = p.settings.serve_mailbox.then(|| Arc::new(Mutex::new(Mailbox::default())));
-        let (net, rx) =
-            Net::start(ident.clone(), ctx.clone(), listen, p.settings.proxy.clone(), mb, Some(p.settings.hide_ip));
-        let p2p_error = net.p2p_error.clone();
+        let routes = Routes {
+            listen,
+            proxy: p.settings.proxy.clone(),
+            iroh: Some(p.settings.hide_ip),
+            tor: Some(if vault.is_some() { TorDir::Keep(store::tor_dir()) } else { TorDir::Temporary }),
+            tor_only: p.settings.tor,
+        };
+        let (net, rx) = Net::open(ident.clone(), ctx.clone(), mb, routes);
+        let p2p_error = net.error.clone();
         ctx.send_viewport_cmd(egui::ViewportCommand::ContentProtected(p.settings.screen_protect));
         let dsa = Arc::new(pq::Dsa::from_identity(&ident));
         let mut s = Self {
@@ -368,7 +369,7 @@ impl Session {
             }
         }
         if let Some(e) = p2p_error {
-            s.toast(format!("Connexion automatique indisponible : {e}"), ctx);
+            s.toast(format!("Connexion indisponible : {e}"), ctx);
         }
         s.reconnect_all();
         s
@@ -377,7 +378,7 @@ impl Session {
     /// Rejoint automatiquement contacts, membres des espaces et boîtes aux lettres hors ligne.
     fn reconnect_all(&mut self) {
         let Some(n) = &self.net else { return };
-        if !n.has_p2p() {
+        if !n.reaches_codes() {
             return;
         }
         let mut keys: Vec<String> = self.p.contacts.iter().map(|c| c.key.clone()).collect();
@@ -557,19 +558,46 @@ impl Session {
         }
     }
 
-    /// Adresse mise dans les invitations. Avec un proxy (Tor), jamais l'adresse IP : seulement celle des réglages.
+    /// Adresse mise dans les invitations : le code ami, que Tor sait toujours joindre.
+    /// Jamais l'adresse IP. Hors mode anonyme, une adresse réglée à la main peut la remplacer.
     fn my_addr(&self) -> Option<String> {
-        if !self.p.settings.public_addr.trim().is_empty() {
-            return Some(self.p.settings.public_addr.trim().to_string());
+        let manual = self.p.settings.public_addr.trim();
+        if !self.p.settings.tor && !manual.is_empty() {
+            return Some(manual.to_string());
         }
-        if !self.p.settings.proxy.trim().is_empty() {
-            return None;
+        Some(self.me.clone())
+    }
+
+    fn tor_status(&self) -> TorStatus {
+        match &self.net {
+            Some(n) => n.tor_status(),
+            None => TorStatus::Ready,
         }
-        if self.net.as_ref().map(|n| n.has_p2p()).unwrap_or(false) {
-            return Some(self.me.clone());
+    }
+
+    /// Active ou coupe le mode anonyme, sans redémarrer.
+    fn set_tor(&mut self, on: bool, ctx: &egui::Context) {
+        if on == self.p.settings.tor {
+            return;
         }
-        let port = self.net.as_ref().and_then(|n| n.port).unwrap_or(self.p.settings.port);
-        Some(format!("{}:{}", local_ip().unwrap_or_else(|| "127.0.0.1".into()), port))
+        if on && self.voice.is_some() {
+            self.leave_voice();
+        }
+        self.p.settings.tor = on;
+        self.dirty = true;
+        let st = &self.p.settings;
+        let listen = st.listen.then_some(st.port);
+        if let Some(n) = &self.net {
+            n.set_tor_only(on, Some(st.hide_ip), listen);
+        }
+        // Reconnexion à tout le monde dans quelques secondes, par le nouveau chemin.
+        self.last_reconnect = ctx.input(|i| i.time) - 27.0;
+        let msg = if on {
+            "Mode anonyme activé : tout passe par Tor. Les connexions directes sont coupées."
+        } else {
+            "Mode anonyme coupé : connexions plus rapides, mais le relais peut voir votre adresse IP."
+        };
+        self.toast(msg, ctx);
     }
 
     fn toast(&mut self, msg: impl Into<String>, ctx: &egui::Context) {
@@ -1634,6 +1662,10 @@ impl eframe::App for VoileApp {
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
                     s.save();
+                    // Arrête Tor proprement (et efface ses données d'une session éphémère).
+                    if let Some(n) = &s.net {
+                        n.shutdown();
+                    }
                 }
                 let act = main_ui(ctx, s);
                 let act = if matches!(act, Action::None) && s.idle_tick() { Action::Lock } else { act };
@@ -2071,6 +2103,11 @@ fn sidebar(ctx: &egui::Context, s: &mut Session) {
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(USERBAR).inner_margin(egui::Margin::symmetric(8, 8)))
                 .show_inside(ui, |ui| user_bar(ui, s));
+            egui::TopBottomPanel::bottom("torbar")
+                .exact_height(34.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(USERBAR).inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 0 }))
+                .show_inside(ui, |ui| tor_bar(ui, s));
             if s.voice.is_some() {
                 egui::TopBottomPanel::bottom("voicebar")
                     .show_separator_line(false)
@@ -2284,6 +2321,61 @@ fn user_bar(ui: &mut egui::Ui, s: &mut Session) {
                 "Session éphémère : rien n'est enregistré"
             };
             ui.label(RichText::new(label).size(15.0)).on_hover_text(tip);
+        });
+    });
+}
+
+/// Interrupteur dessiné : vert à droite quand il est activé.
+fn switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
+    let t = ui.ctx().animate_bool(resp.id, on);
+    let p = ui.painter();
+    p.rect_filled(r, 9.0, if on { GREEN } else { SELECTED });
+    let x = egui::lerp(r.left() + 9.0..=r.right() - 9.0, t);
+    p.circle_filled(egui::pos2(x, r.center().y), 7.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Bandeau du mode anonyme, toujours visible : état de Tor et interrupteur.
+fn tor_bar(ui: &mut egui::Ui, s: &mut Session) {
+    let on = s.p.settings.tor;
+    let (text, col, tip) = match (on, s.tor_status()) {
+        (false, _) => (
+            "Mode anonyme coupé".to_string(),
+            Color32::from_rgb(0xF0, 0xB2, 0x32),
+            "Connexions rapides par un relais, qui peut voir votre adresse IP et à qui vous parlez.\nVos messages restent chiffrés.".to_string(),
+        ),
+        (true, TorStatus::Ready) => (
+            "Anonyme · Tor".to_string(),
+            GREEN,
+            "Tout passe par Tor : personne ne voit votre adresse IP ni à qui vous parlez.".to_string(),
+        ),
+        (true, TorStatus::Publishing) => (
+            "Tor : presque prêt…".to_string(),
+            Color32::from_rgb(0xF0, 0xB2, 0x32),
+            "Vous pouvez déjà joindre vos contacts. Eux pourront vous joindre dans un instant.".to_string(),
+        ),
+        (true, TorStatus::Connecting(p)) => (
+            format!("Connexion à Tor… {p} %"),
+            Color32::from_rgb(0xF0, 0xB2, 0x32),
+            "La première connexion peut prendre une minute.".to_string(),
+        ),
+        (true, TorStatus::Failed(e)) => (
+            "Tor bloqué".to_string(),
+            RED,
+            format!("Rien ne part tant que Tor ne marche pas : votre adresse IP reste protégée.\n{e}"),
+        ),
+    };
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.5, col);
+        ui.label(RichText::new(text).size(12.5).color(col)).on_hover_text(&tip);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let hint = if on { "Couper le mode anonyme" } else { "Activer le mode anonyme (Tor)" };
+            if switch(ui, on).on_hover_text(hint).clicked() {
+                let ctx = ui.ctx().clone();
+                s.set_tor(!on, &ctx);
+            }
         });
     });
 }
@@ -2890,15 +2982,12 @@ fn add_friend(ui: &mut egui::Ui, s: &mut Session) {
             ui.label(RichText::new(&fp).monospace().color(Color32::WHITE));
         });
         ui.add_space(6.0);
-        let (p2p, hide) = (s.net.as_ref().map(|n| n.has_p2p()).unwrap_or(false), s.p.settings.hide_ip);
-        let text = if !s.p.settings.proxy.trim().is_empty() {
-            "Un proxy (Tor) est réglé : les codes amis sont désactivés pour ne pas révéler votre adresse IP. Échangez des adresses .onion:port."
-        } else if !p2p {
-            "Connexion automatique indisponible : vérifiez votre connexion internet."
-        } else if hide {
-            "Connexion automatique active, sans adresse à échanger ni réglage de box. Votre adresse IP reste cachée à vos contacts (tout passe par un relais chiffré)."
+        let text = if s.p.settings.tor {
+            "Mode anonyme : Voile trouve vos amis par Tor avec ce seul code. Personne ne voit votre adresse IP ni à qui vous parlez. La première connexion peut prendre une minute."
+        } else if s.p.settings.hide_ip {
+            "Connexion rapide par un relais chiffré : vos contacts ne voient pas votre adresse IP, mais le relais la voit. Les amis en mode anonyme sont joints par Tor."
         } else {
-            "Connexion automatique active. Connexion directe quand c'est possible : plus rapide, mais vos contacts peuvent voir votre adresse IP."
+            "Connexion directe quand c'est possible : plus rapide, mais vos contacts peuvent voir votre adresse IP."
         };
         ui.label(RichText::new(text).size(12.5).color(MUTED));
         ui.label(RichText::new("🔒 Chiffrement hybride post-quantique (X25519 + ML-KEM-768)").size(12.5).color(MUTED));
@@ -3067,9 +3156,6 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
         }),
         Modal::Invite(code) => modal_window(ctx, "Inviter des personnes", &mut open, |ui| {
             ui.label(RichText::new("Envoyez ce code par un canal sûr. Il contient la clé secrète de l'espace : quiconque l'a peut le rejoindre.").color(MUTED));
-            if s.my_addr().is_none() {
-                ui.label(RichText::new("⚠ Un proxy (Tor) est réglé : ce code ne contient aucune adresse pour vous joindre. Indiquez votre adresse .onion:port dans les Réglages, puis refaites l'invitation.").size(12.5).color(Color32::from_rgb(0xF0, 0xB2, 0x32)));
-            }
             ui.add_space(8.0);
             let mut c = code.clone();
             egui::Frame::new().fill(RAIL).corner_radius(4.0).inner_margin(10.0).show(ui, |ui| {
@@ -3169,19 +3255,29 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
             });
             ui.label(RichText::new("Hors appel. Votre statut passe aussi à « Inactif » après 10 min sans activité.").size(12.0).color(MUTED));
             ui.add_space(6.0);
-            changed |= ui
-                .checkbox(&mut s.p.settings.hide_ip, "Cacher mon adresse IP à mes contacts (au prochain démarrage)")
-                .changed();
-            ui.label(RichText::new("Tout passe par un relais qui ne peut rien lire. Désactivez-le pour des appels vidéo plus fluides.").size(12.0).color(MUTED));
-            ui.add_space(6.0);
-            changed |= ui.checkbox(&mut s.p.settings.listen, "Accepter aussi les connexions par adresse ip:port, en réseau local ou via Tor (au prochain démarrage)").changed();
-            ui.add_space(10.0);
-            field_label(ui, "PROXY SOCKS5 POUR SORTIR (TOR : 127.0.0.1:9050)");
-            changed |= text_field(ui, &mut s.p.settings.proxy, "Vide = connexion directe", false).changed();
-            ui.label(RichText::new("Avec un proxy, les codes amis ne fonctionnent plus : ils révéleraient votre adresse IP. Utilisez des adresses .onion:port. Si vous retirez le proxy, les codes amis reviennent au prochain démarrage.").size(12.0).color(MUTED));
-            ui.add_space(8.0);
-            field_label(ui, "ADRESSE À METTRE DANS LES INVITATIONS (EX. ADRESSE .ONION)");
-            changed |= text_field(ui, &mut s.p.settings.public_addr, "Vide = automatique (aucune avec un proxy)", false).changed();
+            let mut tor = s.p.settings.tor;
+            if ui.checkbox(&mut tor, "Mode anonyme : tout passer par Tor (recommandé)").changed() {
+                let ctx = ui.ctx().clone();
+                s.set_tor(tor, &ctx);
+            }
+            ui.label(RichText::new("Personne ne voit votre adresse IP ni à qui vous parlez. Appels plus lents. Aussi en bas à gauche.").size(12.0).color(MUTED));
+            if !s.p.settings.tor {
+                ui.add_space(6.0);
+                ui.label(RichText::new("HORS MODE ANONYME").size(12.0).strong().color(Color32::WHITE));
+                changed |= ui
+                    .checkbox(&mut s.p.settings.hide_ip, "Cacher mon adresse IP à mes contacts (au prochain démarrage)")
+                    .changed();
+                ui.label(RichText::new("Tout passe par un relais qui ne peut rien lire, mais voit votre adresse IP.").size(12.0).color(MUTED));
+                ui.add_space(6.0);
+                changed |= ui.checkbox(&mut s.p.settings.listen, "Accepter aussi les connexions par adresse ip:port, en réseau local").changed();
+                ui.add_space(10.0);
+                field_label(ui, "PROXY SOCKS5 POUR LES ADRESSES IP:PORT");
+                changed |= text_field(ui, &mut s.p.settings.proxy, "Vide = connexion directe", false).changed();
+                ui.label(RichText::new("Avec un proxy, les codes amis passent par le Tor de Voile.").size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                field_label(ui, "ADRESSE À METTRE DANS LES INVITATIONS");
+                changed |= text_field(ui, &mut s.p.settings.public_addr, "Vide = votre code ami", false).changed();
+            }
             ui.add_space(12.0);
             ui.label(RichText::new("MESSAGES HORS LIGNE").size(12.0).strong().color(Color32::WHITE));
             changed |= ui

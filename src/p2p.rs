@@ -21,12 +21,12 @@ pub type LocalStream = std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
 pub type LocalStream = std::net::TcpStream;
 #[cfg(unix)]
-type AsyncLocal = tokio::net::UnixStream;
+pub type AsyncLocal = tokio::net::UnixStream;
 #[cfg(not(unix))]
-type AsyncLocal = tokio::net::TcpStream;
+pub type AsyncLocal = tokio::net::TcpStream;
 
 #[cfg(unix)]
-fn local_pair() -> std::io::Result<(LocalStream, LocalStream)> {
+pub fn local_pair() -> std::io::Result<(LocalStream, LocalStream)> {
     LocalStream::pair()
 }
 
@@ -49,7 +49,7 @@ fn loopback_pair() -> std::io::Result<(std::net::TcpStream, std::net::TcpStream)
 }
 
 #[cfg(not(unix))]
-fn local_pair() -> std::io::Result<(LocalStream, LocalStream)> {
+pub fn local_pair() -> std::io::Result<(LocalStream, LocalStream)> {
     loopback_pair()
 }
 

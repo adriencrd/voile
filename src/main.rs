@@ -11,6 +11,7 @@ mod p2p;
 mod pq;
 mod net;
 mod store;
+mod tor;
 mod video;
 
 use eframe::egui;
@@ -53,12 +54,18 @@ fn run_mailbox(port: u16) -> ! {
         });
     let code = crypto::public_hex(&ident);
     let (net, rx) =
-        net::Net::start(ident, egui::Context::default(), Some(port), String::new(), Some(mb.clone()), Some(false));
-    match &net.p2p_error {
+        net::Net::open(ident, egui::Context::default(), Some(mb.clone()), net::Routes {
+            listen: Some(port),
+            proxy: String::new(),
+            iroh: Some(false),
+            tor: Some(tor::TorDir::Keep(path.with_file_name("boite-tor"))),
+            tor_only: false,
+        });
+    match &net.error {
         None => println!("Code de cette boîte aux lettres (à coller dans Réglages de Voile) :\n{code}"),
         Some(e) => eprintln!("Connexion automatique indisponible : {e}"),
     }
-    match net.port {
+    match net.port() {
         Some(p) => println!("Boîte aux lettres Voile à l'écoute sur le port {p}. Ctrl+C pour arrêter."),
         None => {
             eprintln!("Impossible d'ouvrir le port {port}.");
