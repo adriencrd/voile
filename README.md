@@ -13,11 +13,177 @@ Salons, messages privés, appels et partage d'écran, chiffrés de bout en bout.
 ![Chiffrement hybride post-quantique](https://img.shields.io/badge/chiffrement-hybride%20post--quantique-23A55A)
 ![Statut expérimental](https://img.shields.io/badge/statut-exp%C3%A9rimental-F0B232)
 
-[Aperçu](#aperçu) · [Fonctions](#fonctions) · [Démarrer](#démarrer) · [Comment ça marche](#comment-ça-marche) · [Sécurité](#sécurité) · [Développement](#développement)
+[Comment ça marche](#comment-ça-marche) · [Est-ce sécurisé ?](#est-ce-vraiment-sécurisé-) · [Aperçu](#aperçu) · [Démarrer](#démarrer) · [Développement](#développement)
 
 <img src="docs/captures/salon.png" width="900" alt="Un salon de Voile : espaces à gauche, conversation au centre, membres à droite">
 
 </div>
+
+## L'idée en 30 secondes
+
+Sur une messagerie classique, tout passe par les serveurs d'une entreprise : votre compte, vos contacts, vos messages.
+Voile n'a pas de serveur à lui. **Les messages vont d'un ordinateur à l'autre, dans une enveloppe que seul le destinataire peut ouvrir.**
+
+| | Messagerie avec serveur central | Voile |
+|---|---|---|
+| **Votre identité** | Un compte, souvent lié à un e-mail ou un numéro | Une clé créée sur votre Mac |
+| **Vos messages** | Enregistrés sur des serveurs | Chez vous et chez vos destinataires |
+| **Mot de passe oublié** | L'entreprise vous aide | Personne ne peut vous aider |
+
+## Comment ça marche
+
+### 1. Votre identité est une clé
+
+Au premier lancement, votre Mac crée une **clé secrète**, qui ne le quitte jamais. Il en tire un **code ami**, que vous pouvez donner.
+
+- Le **code ami** ressemble à une adresse : il sert à vous trouver et à vérifier que c'est bien vous.
+- La **clé secrète** ressemble à votre signature : elle seule permet de parler en votre nom.
+
+La clé secrète est rangée dans un **coffre chiffré** sur votre disque, ouvert par votre phrase secrète.
+
+### 2. Vous vous connectez à un ami
+
+Vous collez son code ami, et Voile le retrouve. Par défaut, la connexion passe par un **relais** public :
+il transporte des données illisibles, et votre ami ne voit pas votre adresse IP.
+
+```mermaid
+flowchart LR
+    A["Votre Mac<br/>chiffre"] -->|"données illisibles"| R["Relais<br/>transporte"] -->|"données illisibles"| B["Mac de votre ami<br/>déchiffre"]
+```
+
+Avant le premier message, les deux ordinateurs se prouvent leur identité, puis fabriquent ensemble une clé que le relais ne peut pas connaître.
+
+### 3. Vous envoyez un message
+
+```mermaid
+flowchart LR
+    E["Vous écrivez"] --> S["Voile chiffre<br/>et arrondit la taille"] --> C{"Votre ami<br/>est connecté ?"}
+    C -->|"oui"| D["Le message arrive<br/>tout de suite"]
+    C -->|"non"| M["Enveloppe scellée chez<br/>un autre utilisateur"] --> D2["Remise à son retour"]
+```
+
+Les appels, la caméra et le partage d'écran passent par la même connexion chiffrée.
+
+### 4. Votre ami est absent
+
+L'enveloppe attend chez un ou plusieurs de vos contacts connectés, qui servent de **boîtes aux lettres**. Comme un facteur, chacun voit à qui elle est destinée, mais ne peut pas l'ouvrir.
+
+```mermaid
+sequenceDiagram
+    participant A as Vous
+    participant M as Boîte aux lettres
+    participant B as Votre ami
+    A->>M: Dépose une enveloppe scellée
+    Note over M: Ne peut pas l'ouvrir
+    B->>M: Revient et prouve son identité
+    M->>B: Remet l'enveloppe, puis l'efface
+    Note over B: Ouvre et vérifie la signature
+```
+
+- Il faut avoir déjà été connecté une fois à cet ami.
+- L'enveloppe est gardée 7 jours au plus.
+- Elle est perdue si tous ceux qui la gardent ferment Voile. Une [boîte aux lettres autonome](#héberger-une-boîte-aux-lettres) évite ce problème.
+
+### 5. Vous discutez en groupe
+
+Un **espace** regroupe des salons. Il n'est hébergé nulle part : ses membres connectés se transmettent les messages.
+Chaque message est **signé par son auteur**, donc un membre qui le transmet ne peut pas le modifier sans que cela se voie.
+
+## Est-ce vraiment sécurisé ?
+
+**En bref :** le contenu de vos messages est très bien protégé. Le fait que vous parliez à quelqu'un l'est moins, sauf avec Tor.
+Les algorithmes sont des standards reconnus, mais **la façon dont Voile les assemble n'a pas été vérifiée par des experts indépendants**.
+
+| Ce qui est protégé | Niveau | Pourquoi |
+|---|:---:|---|
+| Le contenu des messages et des appels | 🟢 Fort | Chiffré de votre Mac à celui du destinataire, sans option pour le désactiver |
+| L'identité de vos contacts | 🟢 Fort | Forte une fois le numéro de sécurité comparé |
+| Les données sur votre disque | 🟢 Fort | Coffre chiffré, aussi solide que votre phrase secrète |
+| Votre adresse IP face à vos contacts | 🟢 Fort | Cachée par défaut, si vous gardez ce réglage |
+| Qui parle à qui, et quand | 🟠 Partiel | Le relais le voit, mais pas le contenu |
+| Un Mac déjà piraté | 🔴 Aucun | Un logiciel espion voit la même chose que vous |
+
+### Qui peut voir quoi ?
+
+| | Lire vos messages | Voir votre adresse IP | Savoir à qui vous parlez |
+|---|:---:|:---:|:---:|
+| **Votre destinataire** | Oui | Non ¹ | Oui |
+| **Les membres d'un espace** | Oui, ceux de l'espace | Non ¹ | Oui, dans l'espace |
+| **Le relais** | Non | Oui | Oui |
+| **Une boîte aux lettres** | Non | Non ¹ | Oui, pour ce qu'elle garde |
+| **Votre fournisseur Internet** | Non | Oui | Non, en passant par le relais |
+
+¹ Oui si vous désactivez « Cacher mon adresse IP » ou si vous vous connectez par adresse sans Tor.
+
+### Et si…
+
+| Situation | Que se passe-t-il ? |
+|---|---|
+| **Quelqu'un intercepte la connexion** | Il n'obtient que des données illisibles. |
+| **Quelqu'un se fait passer pour votre ami** | Le code ami contient l'empreinte de ses clés. Si elles ne correspondent pas, la connexion est refusée. |
+| **On vous donne un faux code ami** | Voile ne peut pas le deviner. Comparer le **numéro de sécurité** de vive voix le révèle. |
+| **On vole votre Mac éteint ou verrouillé dans Voile** | Le coffre est chiffré. Chaque essai de phrase secrète est volontairement lent. |
+| **On vole votre clé secrète** | On peut se faire passer pour vous et ouvrir les enveloppes pour absents interceptées. Les discussions en direct déjà passées restent illisibles. |
+| **Un ordinateur quantique apparaît** | Chaque protection combine un algorithme classique et un algorithme conçu pour y résister. |
+| **Quelqu'un vous harcèle** | Bloquez-le : ses connexions sont refusées et ses messages masqués. |
+
+### Comment la connexion est protégée
+
+<details>
+<summary><b>Voir les étapes techniques</b></summary>
+
+```mermaid
+sequenceDiagram
+    participant A as Vous
+    participant B as Votre ami
+    A->>B: Clés jetables X25519 et ML-KEM-768, signées Ed25519
+    B->>A: Clés jetables X25519 et ML-KEM-768, signées Ed25519
+    A->>B: Secret ML-KEM-768
+    B->>A: Secret ML-KEM-768
+    A->>B: Signature ML-DSA-65 de tout l'échange
+    B->>A: Signature ML-DSA-65 de tout l'échange
+    Note over A,B: Les secrets sont combinés en clés de session
+    A->>B: Messages chiffrés
+    B->>A: Messages chiffrés
+```
+
+| Protection | Algorithmes |
+|---|---|
+| Échange de clés | X25519 + ML-KEM-768 |
+| Signatures | Ed25519 + ML-DSA-65 |
+| Connexions | ChaCha20-Poly1305, clé renouvelée toutes les 256 trames |
+| Courrier des absents | X25519 + ML-KEM-768, puis XChaCha20-Poly1305 |
+| Coffre local | Argon2id (64 Mo, 3 passes) + XChaCha20-Poly1305 |
+
+- Les clés jetables changent à chaque connexion : voler une clé plus tard ne permet pas de relire les connexions passées.
+- La taille des messages est arrondie au multiple de 512 octets supérieur, pour en dire moins sur leur contenu.
+- La signature ML-DSA d'un message de groupe n'est vérifiée que si vous avez déjà rencontré son auteur. La signature Ed25519 l'est toujours.
+
+</details>
+
+### Les limites à connaître
+
+- **Une invitation ouvre l'espace.** Toute personne qui a le code peut entrer, et on ne peut pas exclure un membre.
+- **Les messages éphémères reposent sur la confiance.** Un contact peut photographier son écran.
+- **Le bouton panique efface le coffre**, mais un SSD peut garder des traces de l'ancien fichier, qui restent chiffrées.
+- **Un port peut être ouvert.** L'option « Accepter aussi les connexions par adresse », active par défaut, écoute sur toutes les interfaces réseau.
+- **L'historique n'est pas gardé par défaut.** Les messages disparaissent à la fermeture, y compris ceux qui attendaient encore de partir.
+
+### Les bons réflexes
+
+1. Choisissez une phrase secrète longue, que vous n'utilisez nulle part ailleurs.
+2. Comparez le numéro de sécurité avec chaque contact important.
+3. Envoyez les invitations par un canal sûr.
+4. Utilisez Tor si vous devez aussi cacher à qui vous parlez.
+
+### Utiliser Tor
+
+1. Lancez Tor sur votre Mac.
+2. Dans **Réglages**, indiquez le proxy `127.0.0.1:9050`.
+3. Échangez des adresses `.onion:port` au lieu des codes amis.
+
+Les codes amis sont alors désactivés exprès : ils contourneraient Tor et révéleraient votre adresse IP.
+Pour être joignable, il vous faut votre propre service onion, à configurer dans Tor.
 
 ## Aperçu
 
@@ -65,93 +231,6 @@ Pour un simple essai, choisissez **Session éphémère** : rien n'est enregistr�
 1. Cliquez sur votre nom, en bas à gauche, puis sur **Copier mon code ami** et envoyez-le à votre ami.
 2. Votre ami le colle dans **Amis › Ajouter un ami**. Voile vous connecte, même derrière une box Internet.
 3. Comparez votre **numéro de sécurité** de vive voix. S'il est identique, personne ne s'est interposé.
-
-## Comment ça marche
-
-### Trois façons de se joindre
-
-```mermaid
-flowchart LR
-    A["Vous"]
-    B["Votre ami"]
-    R["Relais public iroh"]
-    M["Boîte aux lettres<br/>d'un autre utilisateur"]
-    T["Réseau Tor"]
-
-    A -->|"code ami"| R --> B
-    A -.->|"ami absent : message scellé"| M -.->|"à son retour"| B
-    A ==>|"adresse .onion"| T ==> B
-```
-
-| Chemin | Quand | Qui voit votre adresse IP |
-|---|---|---|
-| **Relais** | Par défaut, avec un code ami | Le relais, mais pas votre contact |
-| **Direct** | Si vous désactivez « Cacher mon adresse IP » | Votre contact, et le relais |
-| **Tor** | Si vous réglez un proxy SOCKS5 | Ni votre contact, ni un relais |
-
-Aucun de ces intermédiaires ne peut lire vos messages.
-
-### L'ouverture d'une connexion
-
-```mermaid
-sequenceDiagram
-    participant A as Vous
-    participant B as Votre ami
-    A->>B: Clés jetables X25519 et ML-KEM-768, signées Ed25519
-    B->>A: Clés jetables X25519 et ML-KEM-768, signées Ed25519
-    A->>B: Secret ML-KEM-768
-    B->>A: Secret ML-KEM-768
-    A->>B: Signature ML-DSA-65 de tout l'échange
-    B->>A: Signature ML-DSA-65 de tout l'échange
-    Note over A,B: Les secrets sont combinés en clés de session
-    A->>B: Messages chiffrés ChaCha20-Poly1305
-    B->>A: Messages chiffrés ChaCha20-Poly1305
-```
-
-Chaque étape associe un algorithme classique et un algorithme **post-quantique**, conçu pour résister aux futurs
-ordinateurs quantiques. Si l'un des deux est cassé un jour, l'autre protège encore.
-
-### Les messages pour les absents
-
-```mermaid
-sequenceDiagram
-    participant A as Vous
-    participant M as Boîte aux lettres
-    participant B as Votre ami absent
-    A->>A: Scelle le message pour votre ami
-    A->>M: Dépose l'enveloppe
-    Note over M: Voit le destinataire et une taille arrondie, pas le texte
-    B->>M: Se connecte et prouve sa clé
-    M->>B: Remet l'enveloppe, puis l'efface
-    B->>B: Ouvre et vérifie la signature
-```
-
-## Sécurité
-
-| Protection | Algorithmes |
-|---|---|
-| Échange de clés | X25519 + ML-KEM-768 |
-| Signatures | Ed25519 + ML-DSA-65 |
-| Connexions | ChaCha20-Poly1305, clé renouvelée toutes les 256 trames |
-| Courrier des absents | X25519 + ML-KEM-768, puis XChaCha20-Poly1305 |
-| Coffre local | Argon2id + XChaCha20-Poly1305 |
-
-### Limites à connaître
-
-- **Le relais en sait un peu.** Il ne peut rien lire, mais il voit les adresses IP et qui parle à qui.
-- **Une boîte aux lettres aussi.** Elle sait qui lui dépose une enveloppe et à qui elle est destinée.
-- **Une invitation est une clé.** Toute personne qui a le code d'un espace peut le rejoindre.
-- **Un port peut être ouvert.** L'option « Accepter aussi les connexions par adresse » écoute sur toutes les interfaces réseau.
-- **Les messages éphémères reposent sur la confiance.** Rien n'empêche un contact de photographier son écran.
-
-### Utiliser Tor
-
-1. Lancez Tor sur votre Mac.
-2. Dans **Réglages**, indiquez le proxy `127.0.0.1:9050`.
-3. Échangez des adresses `.onion:port` au lieu des codes amis.
-
-Les codes amis sont alors désactivés exprès : ils contourneraient Tor et révéleraient votre adresse IP.
-Pour être joignable, il vous faut votre propre service onion, à configurer dans Tor.
 
 ## Développement
 
