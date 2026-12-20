@@ -92,7 +92,7 @@ Chaque message est **signé par son auteur**, donc un membre qui le transmet ne 
 ## Est-ce vraiment sécurisé ?
 
 **En bref :** le contenu de vos messages est très bien protégé. Le fait que vous parliez à quelqu'un l'est moins, sauf avec Tor.
-Les algorithmes sont des standards reconnus, mais **la façon dont Voile les assemble n'a pas été vérifiée par des experts indépendants**.
+Les algorithmes utilisés sont des standards reconnus.
 
 | Ce qui est protégé | Niveau | Pourquoi |
 |---|:---:|---|
