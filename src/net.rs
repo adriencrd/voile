@@ -731,6 +731,9 @@ const SILENCE_MAX: Duration = Duration::from_secs(120);
 
 /// Deux connexions avec la même personne (chacun a appelé l'autre) : les deux côtés
 /// gardent celle ouverte par la plus petite clé, sinon chacun couperait celle de l'autre.
+/// Délai pour qu'une connexion croisée remplace celle qui vient de se fermer.
+const CROSSED_GRACE: Duration = Duration::from_secs(10);
+
 fn keep_new(me: &str, peer: &str, old_dialed: bool, new_dialed: bool) -> bool {
     old_dialed == new_dialed || new_dialed == (me < peer)
 }
@@ -779,6 +782,7 @@ fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dia
         }
     });
     sh.retry.lock().unwrap().remove(&key);
+    let opened = Instant::now();
     let _ = sh.events.send(NetEvent::Connected { key: key.clone(), addr, pq: peer_vk });
     sh.ctx.request_repaint();
     let send_to = |who: &str, w: Wire| {
@@ -853,7 +857,24 @@ fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dia
             }
             // Remplacée par une autre connexion : la personne est toujours là.
             Some(_) => return,
-            None => {}
+            // Coupée exprès (blocage, mode anonyme) : on le signale tout de suite.
+            None => {
+                drop(p);
+                let _ = sh.events.send(NetEvent::Disconnected { key });
+                sh.ctx.request_repaint();
+                return;
+            }
+        }
+    }
+    // Fermée par l'autre juste après l'ouverture : c'est souvent un appel croisé dont l'autre
+    // garde la seconde connexion. On attend un peu qu'elle arrive avant d'annoncer un départ.
+    if opened.elapsed() < CROSSED_GRACE {
+        let end = Instant::now() + CROSSED_GRACE;
+        while Instant::now() < end {
+            if sh.peers.lock().unwrap().contains_key(&key) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     let _ = sh.events.send(NetEvent::Disconnected { key });
@@ -1031,6 +1052,9 @@ mod tests {
         a.connect(format!("127.0.0.1:{}", b.port().unwrap()), true);
         b.connect(format!("127.0.0.1:{}", a.port().unwrap()), true);
         std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!((a.sh.peers.lock().unwrap().len(), b.sh.peers.lock().unwrap().len()), (1, 1));
+        // Même plus tard, aucun départ n'est annoncé à tort.
+        std::thread::sleep(CROSSED_GRACE + Duration::from_millis(500));
         assert_eq!((a.sh.peers.lock().unwrap().len(), b.sh.peers.lock().unwrap().len()), (1, 1));
         for rx in [&arx, &brx] {
             assert!(!rx.try_iter().any(|e| matches!(e, NetEvent::Disconnected { .. })));
