@@ -43,15 +43,32 @@ La clé secrète est rangée dans un **coffre chiffré** sur votre disque, ouver
 
 ### 2. Vous vous connectez à un ami
 
-Vous collez son code ami, et Voile le retrouve. Par défaut, la connexion passe par un **relais** public :
-il transporte des données illisibles, et votre ami ne voit pas votre adresse IP.
+Vous collez son code ami, et Voile le retrouve à travers **Tor**, intégré à Voile et activé dès le départ.
+Tor fait passer la connexion par plusieurs relais choisis au hasard, trois de votre côté et trois du côté de votre ami.
+Aucun ne sait à la fois qui vous êtes et à qui vous parlez.
 
 ```mermaid
 flowchart LR
-    A["Votre ordinateur<br/>chiffre"] -->|"données illisibles"| R["Relais<br/>transporte"] -->|"données illisibles"| B["Ordinateur de votre ami<br/>déchiffre"]
+    A["Votre ordinateur<br/>chiffre"] --> T1["1er relais Tor<br/>voit votre adresse IP,<br/>pas votre ami"] --> T2["Relais suivants<br/>ne voient ni l'un<br/>ni l'autre"] --> B["Ordinateur de votre ami<br/>déchiffre"]
 ```
 
-Avant le premier message, les deux ordinateurs se prouvent leur identité, puis fabriquent ensemble une clé que le relais ne peut pas connaître.
+Votre code ami **est** votre adresse Tor : il n'y a rien d'autre à échanger ni à régler.
+Avant le premier message, les deux ordinateurs se prouvent leur identité, puis fabriquent ensemble une clé que personne d'autre ne connaît.
+
+### Le mode anonyme
+
+Un interrupteur, en bas à gauche, montre l'état de Tor et permet de le couper ou de le remettre à tout moment.
+
+| | 🟢 Mode anonyme (par défaut) | 🟠 Mode anonyme coupé |
+|---|---|---|
+| **Chemin** | Tor uniquement | Un relais public [iroh](https://www.iroh.computer/), plus rapide |
+| **Qui voit votre adresse IP** | Le 1er relais Tor, qui ignore à qui vous parlez | Le relais iroh |
+| **Qui sait à qui vous parlez** | Personne | Le relais iroh |
+| **Vitesse** | Messages rapides, appels un peu décalés | Tout est rapide |
+| **Contenu des messages** | Chiffré | Chiffré |
+
+Même mode coupé, vous restez joignable par les amis qui gardent Tor. Le mode anonyme, lui, ne laisse jamais rien passer en dehors de Tor :
+si Tor ne marche pas, rien ne part.
 
 ### 3. Vous envoyez un message
 
@@ -91,7 +108,7 @@ Chaque message est **signé par son auteur**, donc un membre qui le transmet ne 
 
 ## Est-ce vraiment sécurisé ?
 
-**En bref :** le contenu de vos messages est très bien protégé. Le fait que vous parliez à quelqu'un l'est moins, sauf avec Tor.
+**En bref :** le contenu de vos messages est très bien protégé. Avec le mode anonyme, activé par défaut, votre adresse IP et vos contacts le sont aussi.
 Les algorithmes utilisés sont des standards reconnus.
 
 | Ce qui est protégé | Niveau | Pourquoi |
@@ -99,21 +116,20 @@ Les algorithmes utilisés sont des standards reconnus.
 | Le contenu des messages et des appels | 🟢 Fort | Chiffré de votre ordinateur à celui du destinataire, sans option pour le désactiver |
 | L'identité de vos contacts | 🟢 Fort | Forte une fois le numéro de sécurité comparé |
 | Les données sur votre disque | 🟢 Fort | Coffre chiffré, aussi solide que votre phrase secrète |
-| Votre adresse IP face à vos contacts | 🟢 Fort | Cachée par défaut, si vous gardez ce réglage |
-| Qui parle à qui, et quand | 🟠 Partiel | Le relais le voit, mais pas le contenu |
+| Votre adresse IP | 🟢 Fort | Cachée par Tor à vos contacts et aux relais, sauf au premier |
+| Qui parle à qui | 🟢 Fort | Tor ne laisse à aucun relais les deux bouts. 🟠 Partiel si vous coupez le mode anonyme |
 | Un ordinateur déjà piraté | 🔴 Aucun | Un logiciel espion voit la même chose que vous |
 
 ### Qui peut voir quoi ?
 
 | | Lire vos messages | Voir votre adresse IP | Savoir à qui vous parlez |
 |---|:---:|:---:|:---:|
-| **Votre destinataire** | Oui | Non ¹ | Oui |
-| **Les membres d'un espace** | Oui, ceux de l'espace | Non ¹ | Oui, dans l'espace |
-| **Le relais** | Non | Oui | Oui |
-| **Une boîte aux lettres** | Non | Non ¹ | Oui, pour ce qu'elle garde |
-| **Votre fournisseur Internet** | Non | Oui | Non, en passant par le relais |
-
-¹ Oui si vous désactivez « Cacher mon adresse IP » ou si vous vous connectez par adresse sans Tor.
+| **Votre destinataire** | Oui | Non | Oui |
+| **Les membres d'un espace** | Oui, ceux de l'espace | Non | Oui, dans l'espace |
+| **Une boîte aux lettres** | Non | Non | Oui, pour ce qu'elle garde |
+| **Les relais Tor** | Non | Le premier seulement | Non |
+| **Votre fournisseur Internet** | Non | Oui | Non : il voit seulement que vous utilisez Tor |
+| **Le relais iroh** *(mode anonyme coupé)* | Non | Oui | Oui |
 
 ### Et si…
 
@@ -125,6 +141,7 @@ Les algorithmes utilisés sont des standards reconnus.
 | **On vole votre ordinateur éteint ou verrouillé dans Voile** | Le coffre est chiffré. Chaque essai de phrase secrète est volontairement lent. |
 | **On vole votre clé secrète** | On peut se faire passer pour vous et ouvrir les enveloppes pour absents interceptées. Les discussions en direct déjà passées restent illisibles. |
 | **Un ordinateur quantique apparaît** | Chaque protection combine un algorithme classique et un algorithme conçu pour y résister. |
+| **Quelqu'un a votre code ami** | Il peut savoir si vous êtes en ligne, mais pas où vous êtes. |
 | **Quelqu'un vous harcèle** | Bloquez-le : ses connexions sont refusées et ses messages masqués. |
 
 ### Comment la connexion est protégée
@@ -157,6 +174,8 @@ sequenceDiagram
 
 - Les clés jetables changent à chaque connexion : voler une clé plus tard ne permet pas de relire les connexions passées.
 - La taille des messages est arrondie au multiple de 512 octets supérieur, pour en dire moins sur leur contenu.
+- Tor utilise un chiffrement classique. Celui de Voile, post-quantique, passe à l'intérieur : vos messages restent protégés même si Tor était un jour cassé.
+- Votre clé reste en mémoire : Tor ne l'écrit jamais sur le disque, un test automatique le vérifie.
 - La signature ML-DSA d'un message de groupe n'est vérifiée que si vous avez déjà rencontré son auteur. La signature Ed25519 l'est toujours.
 
 </details>
@@ -166,7 +185,9 @@ sequenceDiagram
 - **Une invitation ouvre l'espace.** Toute personne qui a le code peut entrer, et on ne peut pas exclure un membre.
 - **Les messages éphémères reposent sur la confiance.** Un contact peut photographier son écran.
 - **Le bouton panique efface le coffre**, mais un SSD peut garder des traces de l'ancien fichier, qui restent chiffrées.
-- **Un port peut être ouvert.** L'option « Accepter aussi les connexions par adresse », active par défaut, écoute sur toutes les interfaces réseau.
+- **Couper le mode anonyme ouvre un port.** L'option « Accepter aussi les connexions par adresse » écoute alors sur toutes les interfaces réseau.
+- **Tor n'est pas magique.** Quelqu'un qui surveille à la fois votre connexion et celle de votre ami pourrait rapprocher les horaires.
+- **Les appels par Tor sont un peu décalés.** Coupez le mode anonyme pour un appel plus fluide, en sachant ce que cela révèle.
 - **L'historique n'est pas gardé par défaut.** Les messages disparaissent à la fermeture, y compris ceux qui attendaient encore de partir.
 
 ### Selon votre système
@@ -188,16 +209,12 @@ La version Mac est la plus éprouvée. Sur Windows et Linux, les appels, la cam�
 1. Choisissez une phrase secrète longue, que vous n'utilisez nulle part ailleurs.
 2. Comparez le numéro de sécurité avec chaque contact important.
 3. Envoyez les invitations par un canal sûr.
-4. Utilisez Tor si vous devez aussi cacher à qui vous parlez.
+4. Gardez le mode anonyme, sauf pour un appel qui doit être fluide.
 
-### Utiliser Tor
+### Utiliser votre propre Tor
 
-1. Lancez Tor sur votre ordinateur.
-2. Dans **Réglages**, indiquez le proxy `127.0.0.1:9050`.
-3. Échangez des adresses `.onion:port` au lieu des codes amis.
-
-Les codes amis sont alors désactivés exprès : ils contourneraient Tor et révéleraient votre adresse IP.
-Pour être joignable, il vous faut votre propre service onion, à configurer dans Tor.
+Inutile en temps normal : Voile a son propre Tor. Mode anonyme coupé, les **Réglages** acceptent un proxy SOCKS5, par exemple `127.0.0.1:9050`.
+Il sert aux adresses `ip:port` ; les codes amis passent toujours par le Tor de Voile.
 
 ## Aperçu
 
@@ -241,6 +258,8 @@ Pour un simple essai, choisissez **Session éphémère** : rien n'est enregistr�
 2. Votre ami le colle dans **Amis › Ajouter un ami**. Voile vous connecte, même derrière une box Internet.
 3. Comparez votre **numéro de sécurité** de vive voix. S'il est identique, personne ne s'est interposé.
 
+Au premier lancement, la connexion à Tor prend environ une minute : attendez que le bandeau en bas à gauche passe au vert.
+
 ## Compiler Voile
 
 ### Ce qu'il faut
@@ -274,7 +293,7 @@ sudo apt-get install build-essential pkg-config libclang-dev libasound2-dev libp
 
 </details>
 
-- **Rust 1.91 ou plus récent**, à installer depuis [rustup.rs](https://rustup.rs). S'il est déjà installé, mettez-le à jour :
+- **Rust 1.92 ou plus récent**, à installer depuis [rustup.rs](https://rustup.rs). S'il est déjà installé, mettez-le à jour :
 
   ```bash
   rustup update stable
@@ -336,7 +355,7 @@ Les programmes se téléchargent dans l'onglet **Actions** : ouvrez la dernière
 | Message | Solution |
 |---|---|
 | `cargo: command not found` | Fermez puis rouvrez le Terminal après avoir installé Rust. |
-| `requires rustc 1.91 or newer` | Lancez `rustup update stable`. |
+| `requires rustc 1.92 or newer` | Lancez `rustup update stable`. |
 | `No module named 'PIL'` | Pillow manque : reprenez l'étape 3. |
 | `externally-managed-environment` | Votre Python vient de Homebrew. Lancez `python3 -m venv .venv && source .venv/bin/activate && pip install pillow`, puis relancez la fabrication dans le même Terminal. |
 | macOS bloque l'application sur un autre Mac | Elle n'est pas signée avec un compte développeur Apple. Autorisez-la dans **Réglages Système › Confidentialité et sécurité**. |
