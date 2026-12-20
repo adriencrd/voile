@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Voile
+Comment=Messagerie chiffrée de bout en bout
+Exec=voile
+Icon=voile
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=voile

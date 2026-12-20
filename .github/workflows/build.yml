@@ -1,0 +1,86 @@
+name: Compilation
+
+on:
+  push:
+    branches: [main, windows-linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  voile:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bibliothèques Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libasound2-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libegl-dev libgbm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb libgl1-mesa-dri
+
+      - name: Rust
+        run: rustup update stable && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Compiler
+        run: cargo build --release --locked
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Tests par Internet
+        run: cargo test --release --locked -- --ignored
+
+      - name: Lancer l'app (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s "-screen 0 1400x900x24" ./target/release/voile --screenshot capture.png
+          test -s capture.png
+
+      - name: Lancer l'app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process .\target\release\voile.exe -ArgumentList '--screenshot','capture.png' -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "L'app ne s'est pas fermée" }
+          if (-not (Test-Path capture.png)) { throw "Pas de capture (code $($p.ExitCode))" }
+
+      - name: Préparer le paquet (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p paquet/voile
+          cp target/release/voile packaging/voile.desktop paquet/voile/
+          cp docs/icone.png paquet/voile/voile.png
+          tar -C paquet -czf voile-linux-x86_64.tar.gz voile
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voile-${{ runner.os }}
+          path: |
+            target/release/voile.exe
+            voile-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-${{ runner.os }}
+          path: capture.png
+          if-no-files-found: ignore

@@ -37,10 +37,16 @@ fn safe_name(name: &str) -> String {
     let base = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or("fichier");
     let clean: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
         .take(120)
         .collect();
-    let clean = clean.trim_start_matches('.').to_string();
+    // Windows refuse les points et espaces finaux, et réserve des noms comme CON ou NUL.
+    let clean = clean.trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    let stem = clean.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.chars().count() == 4;
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+        return format!("_{clean}");
+    }
     if clean.is_empty() {
         "fichier".into()
     } else {
@@ -131,7 +137,7 @@ pub fn save_to_downloads(a: &Attachment) -> Result<PathBuf, String> {
         i += 1;
     }
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    // Marqué « venu d'Internet » : macOS vérifiera le fichier avant de l'ouvrir.
+    // Marqué « venu d'Internet » quand le système le permet (voir guard.rs).
     crate::guard::quarantine(&path);
     Ok(path)
 }
@@ -232,5 +238,8 @@ mod tests {
     fn names_are_sanitized() {
         assert_eq!(safe_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_name(".cache"), "cache");
+        assert_eq!(safe_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_name("COM1"), "_COM1");
+        assert_eq!(safe_name("a?b*c.png. "), "abc.png");
     }
 }

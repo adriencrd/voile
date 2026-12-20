@@ -17,7 +17,6 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -188,7 +187,8 @@ impl Duplex for TcpStream {
     }
 }
 
-impl Duplex for UnixStream {
+#[cfg(unix)]
+impl Duplex for std::os::unix::net::UnixStream {
     fn clone_box(&self) -> io::Result<Box<dyn Duplex>> {
         Ok(Box::new(self.try_clone()?))
     }

@@ -276,6 +276,8 @@ pub struct Session {
     auto_idled: bool,
     /// Verrouillé tout seul par inactivité.
     idle_locked: bool,
+    /// Dernière action dans Voile (sert quand le système ne donne pas l'inactivité).
+    last_input: std::time::Instant,
     last_reconnect: f64,
     /// Pièce jointe prête à partir avec le prochain message.
     attach: Option<Attachment>,
@@ -337,6 +339,7 @@ impl Session {
             dsa,
             auto_idled: false,
             idle_locked: false,
+            last_input: std::time::Instant::now(),
             last_reconnect: 0.0,
             attach: None,
             recorder: None,
@@ -512,6 +515,7 @@ impl Session {
             dsa,
             auto_idled: false,
             idle_locked: false,
+            last_input: std::time::Instant::now(),
             ident,
             me,
             p,
@@ -1363,7 +1367,8 @@ impl Session {
         if self.demo || self.net.is_none() {
             return false;
         }
-        let idle = guard::system_idle_secs();
+        // Lu avant de noter la nouvelle action : au retour sur la fenêtre, le verrouillage a bien lieu.
+        let idle = guard::system_idle_secs().unwrap_or_else(|| self.last_input.elapsed().as_secs_f64());
         let ctx = self.ctx.clone();
         if let Some(ctx) = &ctx {
             if self.p.status == "online" && idle >= AUTO_IDLE_SECS {
@@ -1380,6 +1385,9 @@ impl Session {
         if self.vault.is_some() && m > 0 && self.voice.is_none() && idle >= m as f64 * 60.0 {
             self.idle_locked = true;
             return true;
+        }
+        if ctx.is_some_and(|c| c.input(|i| !i.raw.events.is_empty())) {
+            self.last_input = std::time::Instant::now();
         }
         false
     }
@@ -1697,7 +1705,7 @@ fn setup_style(ctx: &egui::Context) {
     v.widgets.inactive.fg_stroke.color = TEXT;
     v.widgets.hovered.fg_stroke.color = Color32::WHITE;
     v.widgets.active.fg_stroke.color = Color32::WHITE;
-    // Toujours le thème sombre, même si macOS est en mode clair : sinon le texte
+    // Toujours le thème sombre, même si le système est en mode clair : sinon le texte
     // tapé devient noir sur les champs sombres.
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, v.clone());
@@ -2702,7 +2710,7 @@ fn attachment_view(ui: &mut egui::Ui, s: &mut Session, id: &str, a: &Attachment)
                         }
                     });
                     ui.add_space(12.0);
-                    if ui.button("⬇ Enregistrer").on_hover_text("Le fichier sera marqué « venu d'Internet » : macOS le vérifiera avant de l'ouvrir.").clicked() {
+                    if ui.button("⬇ Enregistrer").on_hover_text(guard::SAVE_HINT).clicked() {
                         save_att(s, a, now_t);
                     }
                 });
@@ -3136,7 +3144,9 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                 .changed();
             ui.label(RichText::new("Désactivé : les messages disparaissent à la fermeture.").size(12.0).color(MUTED));
             ui.add_space(6.0);
-            if ui
+            if !guard::CAN_HIDE_WINDOW {
+                ui.label(RichText::new("Ce système ne permet pas de cacher Voile dans les captures d'écran.").size(12.0).color(MUTED));
+            } else if ui
                 .checkbox(&mut s.p.settings.screen_protect, "Protéger l'écran : les captures et partages d'écran ne voient pas Voile")
                 .changed()
             {
@@ -3157,7 +3167,7 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                     }
                 });
             });
-            ui.label(RichText::new("Hors appel. Votre statut passe aussi à « Inactif » après 10 min sans toucher l'ordinateur.").size(12.0).color(MUTED));
+            ui.label(RichText::new("Hors appel. Votre statut passe aussi à « Inactif » après 10 min sans activité.").size(12.0).color(MUTED));
             ui.add_space(6.0);
             changed |= ui
                 .checkbox(&mut s.p.settings.hide_ip, "Cacher mon adresse IP à mes contacts (au prochain démarrage)")

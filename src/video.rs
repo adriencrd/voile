@@ -126,7 +126,11 @@ fn screen_grabber() -> impl FnMut() -> Result<image::RgbaImage, String> {
             .or(monitors.first())
             .ok_or("Aucun écran trouvé.")?;
         let img = m.capture_image().map_err(|e| {
-            format!("Capture d'écran refusée : autorisez Voile dans Réglages Système › Confidentialité › Enregistrement de l'écran ({e})")
+            if cfg!(target_os = "macos") {
+                format!("Capture d'écran refusée : autorisez Voile dans Réglages Système › Confidentialité › Enregistrement de l'écran ({e})")
+            } else {
+                format!("Capture d'écran impossible : {e}")
+            }
         })?;
         Ok(image::RgbaImage::from_raw(img.width(), img.height(), img.into_raw()).ok_or("image invalide")?)
     }

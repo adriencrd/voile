@@ -1,3 +1,6 @@
+// Sous Windows : pas de console derrière la fenêtre.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod crypto;
@@ -17,6 +20,15 @@ use std::path::PathBuf;
 /// toujours allumé. Elle garde du courrier scellé qu'elle ne peut pas lire.
 fn run_mailbox(port: u16) -> ! {
     use std::sync::{Arc, Mutex};
+    // Programme sans console sous Windows : il en faut une ici pour afficher le code.
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AllocConsole() -> i32;
+        }
+        unsafe { AllocConsole() };
+    }
     let path = dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Voile")
@@ -96,7 +108,18 @@ fn main() -> eframe::Result<()> {
         .with_title("Voile")
         .with_inner_size([1280.0, 760.0])
         .with_min_inner_size([900.0, 560.0]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        vp = vp.with_app_id("voile");
+        if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../docs/icone.png")) {
+            vp = vp.with_icon(icon);
+        }
+    }
     let mut options = eframe::NativeOptions::default();
+    #[cfg(windows)]
+    {
+        options.renderer = eframe::Renderer::Wgpu;
+    }
     if shot.is_some() {
         vp = vp.with_active(false);
         #[cfg(target_os = "macos")]
