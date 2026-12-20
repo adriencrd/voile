@@ -274,6 +274,9 @@ mod tests {
             assert!(t0.elapsed().as_secs() < 240, "{:?}", tor.status());
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
+        // Arrêté d'abord : tout est écrit, et Windows interdit de lire les fichiers ouverts par Tor.
+        tor.shutdown();
+        drop(tor);
         let mut files = vec![];
         let mut todo = vec![dir.clone()];
         while let Some(d) = todo.pop() {
@@ -291,8 +294,6 @@ mod tests {
             }
         }
         eprintln!("{} fichiers vérifiés, aucune clé", files.len());
-        tor.shutdown();
-        drop(tor);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
