@@ -1,0 +1,14 @@
+/target/
+/dist/
+/shots/
+.DS_Store
+
+# Données personnelles : jamais dans le dépôt
+*.cle
+vault.bin
+boite-aux-lettres.json
+.env
+
+# Notes de travail locales
+/MECHANICS.md
+/mechanics.json
