@@ -57,7 +57,12 @@ pub type OnConn = Arc<dyn Fn(LocalStream, String) + Send + Sync>;
 
 pub struct P2p {
     ep: Endpoint,
-    rt: Arc<tokio::runtime::Runtime>,
+}
+
+/// Moteur commun à tous les points d'accès (un par identité).
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"))
 }
 
 fn hex_id(id: &EndpointId) -> String {
@@ -93,14 +98,7 @@ impl P2p {
     /// Démarre le point d'accès. `hide_ip` : tout passe par le relais, les
     /// contacts ne voient jamais votre adresse IP.
     pub fn start(secret: [u8; 32], hide_ip: bool, on_conn: OnConn) -> Result<P2p, String> {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?,
-        );
-        let ep = rt.block_on(async {
+        let ep = rt().block_on(async {
             let mut b = Endpoint::builder(presets::N0)
                 .secret_key(SecretKey::from_bytes(&secret))
                 .alpns(vec![ALPN.to_vec()]);
@@ -110,7 +108,7 @@ impl P2p {
             b.bind().await.map_err(|e| e.to_string())
         })?;
         let acc = ep.clone();
-        rt.spawn(async move {
+        rt().spawn(async move {
             while let Some(incoming) = acc.accept().await {
                 let on_conn = on_conn.clone();
                 tokio::spawn(async move {
@@ -125,7 +123,7 @@ impl P2p {
                 });
             }
         });
-        Ok(P2p { ep, rt })
+        Ok(P2p { ep })
     }
 
     /// Joint un contact par sa clé, où qu'il soit. Bloquant (appelé depuis un fil).
@@ -135,7 +133,7 @@ impl P2p {
             .ok_or("code ami invalide")?;
         let id = EndpointId::from_bytes(&bytes).map_err(|e| e.to_string())?;
         let ep = self.ep.clone();
-        self.rt.block_on(async move {
+        rt().block_on(async move {
             let conn = tokio::time::timeout(DIAL_TIMEOUT, ep.connect(id, ALPN))
                 .await
                 .map_err(|_| "pas de réponse (hors ligne ?)".to_string())?
@@ -147,7 +145,7 @@ impl P2p {
 
     pub fn shutdown(&self) {
         let ep = self.ep.clone();
-        let _ = self.rt.block_on(async move {
+        let _ = rt().block_on(async move {
             tokio::time::timeout(Duration::from_secs(2), ep.close()).await
         });
     }

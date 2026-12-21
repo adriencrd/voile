@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod crypto;
 mod guard;
+mod ids;
 mod mailbox;
 mod media;
 mod p2p;
@@ -17,9 +18,24 @@ mod video;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// Adresses réservées par une boîte autonome.
+const MAX_BOX_ADDRS: usize = 64;
+
+/// Écrit un fichier que seul l'utilisateur peut lire.
+fn write_private(path: &std::path::Path, data: &[u8]) {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    if let Err(e) = o.open(path).and_then(|mut f| f.write_all(data)) {
+        eprintln!("Écriture impossible : {e}");
+    }
+}
+
 /// Mode autonome : une boîte aux lettres sans fenêtre, pour un ordinateur
 /// toujours allumé. Elle garde du courrier scellé qu'elle ne peut pas lire.
-fn run_mailbox(port: u16) -> ! {
+fn run_mailbox() -> ! {
     use std::sync::{Arc, Mutex};
     // Programme sans console sous Windows : il en faut une ici pour afficher le code.
     #[cfg(windows)]
@@ -49,28 +65,34 @@ fn run_mailbox(port: u16) -> ! {
             if let Some(dir) = id_path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(&id_path, crypto::hex(&k.to_bytes()));
+            write_private(&id_path, crypto::hex(&k.to_bytes()).as_bytes());
             k
         });
-    let code = crypto::public_hex(&ident);
+    let main = ids::LocalId::new(ident);
+    let code = main.me.clone();
+    // Adresses réservées, une par relation : deux contacts de la même personne ne voient pas la même boîte.
+    let addr_path = path.with_file_name("boite-adresses.cle");
+    let mut addrs: Vec<Arc<ids::LocalId>> = std::fs::read_to_string(&addr_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(ids::LocalId::from_hex)
+        .collect();
+    let specs = |addrs: &[Arc<ids::LocalId>]| {
+        let mut v = vec![ids::IdSpec { id: main.clone(), allow: ids::Allow::Open, publish: true, fetch: None }];
+        v.extend(addrs.iter().map(|a| ids::IdSpec { id: a.clone(), allow: ids::Allow::Mail, publish: true, fetch: None }));
+        v
+    };
     let (net, rx) =
-        net::Net::open(ident, egui::Context::default(), Some(mb.clone()), net::Routes {
-            listen: Some(port),
+        net::Net::open(main.clone(), egui::Context::default(), Some(mb.clone()), net::Routes {
+            listen: None,
             proxy: String::new(),
-            iroh: Some(false),
+            iroh: None,
             tor: Some(tor::TorDir::Keep(path.with_file_name("boite-tor"))),
-            tor_only: false,
-        });
+            tor_only: true,
+        }, specs(&addrs));
     match &net.error {
-        None => println!("Code de cette boîte aux lettres (à coller dans Réglages de Voile) :\n{code}"),
-        Some(e) => eprintln!("Connexion automatique indisponible : {e}"),
-    }
-    match net.port() {
-        Some(p) => println!("Boîte aux lettres Voile à l'écoute sur le port {p}. Ctrl+C pour arrêter."),
-        None => {
-            eprintln!("Impossible d'ouvrir le port {port}.");
-            std::process::exit(1);
-        }
+        None => println!("Code de cette boîte aux lettres (à coller dans Réglages de Voile, à garder pour vous) :\n{code}\nElle est joignable par Tor, sans ouvrir de port. Ctrl+C pour arrêter."),
+        Some(e) => eprintln!("Connexion à Tor impossible : {e}"),
     }
     let mut last = String::new();
     loop {
@@ -78,21 +100,32 @@ fn run_mailbox(port: u16) -> ! {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 net::NetEvent::Connected { key, .. } => {
-                    net.send(&key, net::Wire::Hello { name: "Boîte aux lettres".into(), tags: vec![], mailbox: true, kem: String::new(), avatar: String::new(), bio: String::new(), status: "online".into(), banner: 0 });
+                    net.send(&key, net::Wire::Hello { name: "Boîte aux lettres".into(), tags: vec![], mailbox: true, kem: String::new(), avatar: String::new(), bio: String::new(), status: "online".into(), banner: 0, boxes: vec![] });
+                }
+                net::NetEvent::Wire { key, wire: net::Wire::BoxNew } if addrs.len() < MAX_BOX_ADDRS => {
+                    let id = ids::LocalId::random();
+                    let me = id.me.clone();
+                    addrs.push(id);
+                    let all: Vec<String> = addrs.iter().map(|a| a.secret()).collect();
+                    write_private(&addr_path, all.join("\n").as_bytes());
+                    net.set_ids(specs(&addrs));
+                    net.send(&key, net::Wire::BoxAddr { code: me });
                 }
                 net::NetEvent::Info(m) => eprintln!("{m}"),
                 _ => {}
             }
         }
-        let snap = serde_json::to_vec(&*mb.lock().unwrap()).unwrap_or_default();
+        let snap = {
+            let mut m = mb.lock().unwrap();
+            std::mem::take(&mut m.dirty).then(|| serde_json::to_vec(&*m).unwrap_or_default())
+        };
+        if let Some(snap) = snap {
+            write_private(&path, &snap);
+        }
         let (t, r) = net.mailbox_stats();
         let line = format!("{t} enveloppe(s) gardée(s) pour {r} destinataire(s)");
         if line != last {
             println!("{line}");
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, &snap);
             last = line;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -101,9 +134,8 @@ fn run_mailbox(port: u16) -> ! {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(i) = args.iter().position(|a| a == "--boite-aux-lettres") {
-        let port = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(47900);
-        run_mailbox(port);
+    if args.iter().any(|a| a == "--boite-aux-lettres") {
+        run_mailbox();
     }
     let shot: Option<PathBuf> = args
         .iter()

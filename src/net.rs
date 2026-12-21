@@ -7,11 +7,12 @@
 
 use crate::crypto::{self, Sealer};
 use crate::store::Attachment;
-use crate::mailbox::{Mailbox, CHUNK};
+use crate::ids::{Allow, IdSpec, LocalId};
+use crate::mailbox::{blob_id, Mailbox, CHUNK};
 use crate::p2p::P2p;
 use crate::pq;
 use crate::tor::{Tor, TorDir, TorStatus};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::Signer;
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,9 @@ pub enum Wire {
         status: String,
         #[serde(default)]
         banner: u32,
+        /// Boîtes où déposer mon courrier quand je suis absent.
+        #[serde(default)]
+        boxes: Vec<String>,
     },
     Post(Post),
     Dm {
@@ -118,6 +122,30 @@ pub enum Wire {
     Fetch,
     Mail {
         blobs: Vec<String>,
+    },
+    /// Enveloppes bien reçues : la boîte peut les effacer.
+    MailAck {
+        ids: Vec<String>,
+    },
+    /// Réponse à un dépôt.
+    Stored {
+        ok: bool,
+    },
+    /// Demande à une boîte autonome une adresse réservée, et sa réponse.
+    BoxNew,
+    BoxAddr {
+        code: String,
+    },
+    /// Accusé de réception d'un message privé.
+    Got {
+        id: String,
+    },
+    /// Le propriétaire d'un espace change sa clé secrète (exclusion, invitation renouvelée).
+    SpaceKey {
+        old: String,
+        new: String,
+        #[serde(default)]
+        gone: Vec<String>,
     },
     /// Présence dans un salon vocal ou un appel.
     Voice {
@@ -161,9 +189,14 @@ impl NetHandle {
 
 pub enum NetEvent {
     /// `pq` : clé publique ML-DSA-65 du pair, prouvée pendant la poignée de main.
-    Connected { key: String, addr: String, pq: Vec<u8> },
+    /// `me` : celle de mes identités qu'il a jointe.
+    Connected { me: String, key: String, addr: String, pq: Vec<u8> },
     Wire { key: String, wire: Wire },
     Disconnected { key: String },
+    /// Courrier scellé pour l'identité `me`.
+    Mail { me: String, blobs: Vec<String> },
+    Deposited { token: String, ok: bool },
+    BoxAddr { relay: String, me: String, addr: Option<String> },
     Info(String),
 }
 
@@ -185,6 +218,8 @@ struct Peer {
     via: Via,
     /// C'est moi qui ai appelé.
     dialed: bool,
+    /// Celle de mes identités que cette personne connaît.
+    me: String,
 }
 
 type Peers = Arc<Mutex<HashMap<String, Peer>>>;
@@ -230,14 +265,36 @@ pub fn is_key(s: &str) -> bool {
 
 /// Attente avant de rappeler automatiquement un contact injoignable : 30 s, puis le double, jusqu'à 10 min.
 const RETRY_MAX: Duration = Duration::from_secs(600);
+/// Hors mode anonyme, un point d'accès iroh par identité, jusqu'à cette limite (les autres passent par Tor).
+const MAX_IROH: usize = 32;
+
+struct Slot {
+    id: Arc<LocalId>,
+    allow: Allow,
+    publish: bool,
+}
+
+/// Quelqu'un qui relève ou dépose du courrier, sans être un contact.
+struct MailPeer {
+    id: u64,
+    tx: Sender<Wire>,
+    /// Identité par laquelle il est entré.
+    me: String,
+    via: Via,
+}
 
 struct Shared {
     peers: Peers,
-    ident: Arc<SigningKey>,
-    dsa: Arc<pq::Dsa>,
+    /// Identité présentée sur le port ouvert (connexions par adresse).
+    main: Arc<LocalId>,
+    ids: Mutex<HashMap<String, Slot>>,
     events: Sender<NetEvent>,
     ctx: eframe::egui::Context,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
+    mail_peers: Mutex<HashMap<String, MailPeer>>,
+    /// Relèves voulues : (mon identité, boîte), avec la connexion en cours.
+    fetching: Mutex<HashMap<(String, String), Option<Box<dyn Duplex>>>>,
+    wanted_fetch: Mutex<HashSet<(String, String)>>,
     sink: AudioSink,
     dialing: Mutex<HashSet<String>>,
     /// Échecs récents : (prochain essai, attente).
@@ -245,6 +302,7 @@ struct Shared {
     proxy: Mutex<String>,
     /// Mode anonyme : tout passe par Tor, rien d'autre n'est permis.
     tor_only: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -253,6 +311,9 @@ impl Shared {
     }
 
     fn allowed(&self, via: Via) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
         match via {
             Via::Tor => true,
             Via::Proxy | Via::Inbound => !self.tor_only.load(Ordering::SeqCst),
@@ -263,12 +324,66 @@ impl Shared {
     /// Coupe ce qui n'est plus permis.
     fn cut_forbidden(&self) {
         self.peers.lock().unwrap().retain(|_, p| self.allowed(p.via));
+        self.mail_peers.lock().unwrap().retain(|_, p| self.allowed(p.via));
     }
 
     fn failed(&self, addr: &str) {
         let mut r = self.retry.lock().unwrap();
         let wait = r.get(addr).map(|(_, w)| (*w * 2).min(RETRY_MAX)).unwrap_or(Duration::from_secs(30));
         r.insert(addr.to_string(), (Instant::now() + wait, wait));
+    }
+
+    fn must_wait(&self, addr: &str) -> bool {
+        self.retry.lock().unwrap().get(addr).is_some_and(|(at, _)| Instant::now() < *at)
+    }
+
+    fn emit(&self, e: NetEvent) {
+        let _ = self.events.send(e);
+        self.ctx.request_repaint();
+    }
+
+    /// Range une enveloppe et la remet tout de suite si son destinataire est là.
+    /// Elle n'est effacée qu'une fois sa réception confirmée.
+    fn store_mail(&self, to: &str, blob: String) -> bool {
+        let Some(mb) = &self.mailbox else { return false };
+        if !mb.lock().unwrap().deposit(to, blob.clone()) {
+            return false;
+        }
+        if let Some(p) = self.mail_peers.lock().unwrap().get(to) {
+            let _ = p.tx.send(Wire::Mail { blobs: vec![blob.clone()] });
+        }
+        if let Some(p) = self.peers.lock().unwrap().get(to) {
+            let _ = p.tx.send(Wire::Mail { blobs: vec![blob] });
+        }
+        self.ctx.request_repaint();
+        true
+    }
+
+    /// Envoie tout le courrier gardé pour `who`, par paquets.
+    fn hand_over(&self, who: &str, tx: &Sender<Wire>) {
+        let Some(mb) = &self.mailbox else { return };
+        let blobs = mb.lock().unwrap().pending(who);
+        // Paquets de CHUNK enveloppes au plus, et de 8 Mo au plus.
+        let mut batch: Vec<String> = vec![];
+        let mut bytes = 0;
+        for b in blobs {
+            if !batch.is_empty() && (batch.len() >= CHUNK || bytes + b.len() > 8 * 1024 * 1024) {
+                let _ = tx.send(Wire::Mail { blobs: std::mem::take(&mut batch) });
+                bytes = 0;
+            }
+            bytes += b.len();
+            batch.push(b);
+        }
+        if !batch.is_empty() {
+            let _ = tx.send(Wire::Mail { blobs: batch });
+        }
+    }
+
+    fn mail_received(&self, who: &str, ids: &[String]) {
+        if let Some(mb) = &self.mailbox {
+            mb.lock().unwrap().confirm(who, ids);
+        }
+        self.ctx.request_repaint();
     }
 }
 
@@ -282,58 +397,243 @@ pub struct Routes {
     pub tor_only: bool,
 }
 
+#[derive(Clone)]
+struct Paths {
+    tor: Option<Arc<Tor>>,
+    /// Points d'accès iroh, un par identité.
+    p2p: Arc<Mutex<HashMap<String, Arc<P2p>>>>,
+    /// iroh voulu : `Some(cacher mon adresse IP)`.
+    iroh: Arc<Mutex<Option<bool>>>,
+    /// Une seule mise à jour des adresses à la fois, à refaire si la liste a changé.
+    sync: Arc<Mutex<()>>,
+    again: Arc<AtomicBool>,
+}
+
 pub struct Net {
     sh: Arc<Shared>,
-    p2p: Arc<Mutex<Option<Arc<P2p>>>>,
-    tor: Option<Arc<Tor>>,
+    paths: Paths,
     pub error: Option<String>,
     port: Arc<Mutex<Option<u16>>>,
 }
 
-fn acceptor(sh: &Arc<Shared>, via: Via) -> crate::p2p::OnConn {
-    let sh = sh.clone();
-    Arc::new(move |s, who| run_conn(Box::new(s), who, sh.clone(), via, false))
+fn acceptor(sh: &Arc<Shared>, via: Via, me: &Arc<LocalId>) -> crate::p2p::OnConn {
+    let (sh, me) = (sh.clone(), me.clone());
+    Arc::new(move |s, who| run_conn(Box::new(s), who, sh.clone(), via, false, me.clone()))
+}
+
+/// Mettre en ligne toutes les adresses d'un coup épuise les circuits de Tor : au plus tant à la fois.
+const PUBLISH_AT_ONCE: usize = 2;
+/// Passé ce délai, on n'attend plus une adresse pour lancer la suivante.
+const PUBLISH_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Les identités à rendre joignables, les codes amis en attente d'abord.
+fn wanted_ids(sh: &Shared) -> Vec<Arc<LocalId>> {
+    let ids = sh.ids.lock().unwrap();
+    let mut v: Vec<_> = ids.values().filter(|s| s.publish).collect();
+    v.sort_by_key(|s| (s.allow != Allow::Invite, s.id.me.clone()));
+    v.into_iter().map(|s| s.id.clone()).collect()
+}
+
+/// Met les adresses joignables (Tor, iroh) en accord avec les identités en service.
+/// Un seul fil s'en charge ; il relit la liste tant qu'elle change.
+fn sync_paths(sh: &Arc<Shared>, paths: &Paths) {
+    paths.again.store(true, Ordering::SeqCst);
+    if let Some(t) = &paths.tor {
+        // Les adresses supprimées s'éteignent tout de suite.
+        t.keep_only(&wanted_ids(sh).iter().map(|i| i.me.clone()).collect());
+    }
+    while paths.again.load(Ordering::SeqCst) {
+        let Ok(_one) = paths.sync.try_lock() else { return };
+        while paths.again.swap(false, Ordering::SeqCst) {
+            #[cfg(test)]
+            if paths.tor.is_none() {
+                fake_tor::publish(sh, &wanted_ids(sh));
+            }
+            sync_iroh(sh, paths);
+            if let Some(t) = &paths.tor {
+                publish_by_turns(sh, paths, t);
+            }
+        }
+    }
+}
+
+/// Une adresse injoignable aussi longtemps est relancée (délai doublé à chaque fois, jusqu'à 10 min).
+const PUBLISH_STUCK: Duration = Duration::from_secs(60);
+
+const PUBLISH_IN_USE: Duration = Duration::from_secs(300);
+
+struct Launch {
+    /// Injoignable depuis.
+    down: Option<Instant>,
+    patience: Duration,
+}
+
+/// Met les adresses Tor en ligne peu à peu, puis les surveille jusqu'à la fermeture.
+fn publish_by_turns(sh: &Arc<Shared>, paths: &Paths, t: &Tor) {
+    let mut launches: HashMap<String, Launch> = HashMap::new();
+    while !sh.closed.load(Ordering::SeqCst) {
+        if paths.again.swap(false, Ordering::SeqCst) {
+            sync_iroh(sh, paths);
+        }
+        let wanted = wanted_ids(sh);
+        let names: HashSet<String> = wanted.iter().map(|i| i.me.clone()).collect();
+        t.keep_only(&names);
+        launches.retain(|me, _| names.contains(me));
+        if !t.is_connected() {
+            // Pas de réseau : les adresses n'y sont pour rien.
+            launches.values_mut().for_each(|l| l.down = l.down.map(|_| Instant::now()));
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        for (me, l) in &mut launches {
+            // Relancer coupe la conversation en cours : on attend alors plus longtemps.
+            let in_use = || sh.peers.lock().unwrap().values().any(|p| p.me == *me);
+            if t.is_reachable(me) {
+                *l = Launch { down: None, patience: PUBLISH_STUCK };
+            } else if l.down.get_or_insert_with(Instant::now).elapsed() > l.patience.max(if in_use() { PUBLISH_IN_USE } else { l.patience }) {
+                t.unpublish(me);
+                *l = Launch { down: None, patience: (l.patience * 2).min(RETRY_MAX) };
+            }
+        }
+        let starting = launches.values().filter(|l| l.down.is_some_and(|d| d.elapsed() < PUBLISH_PATIENCE)).count();
+        match wanted.iter().find(|i| !t.is_published(&i.me)) {
+            Some(next) if starting < PUBLISH_AT_ONCE => {
+                if let Err(e) = t.publish(next, acceptor(sh, Via::Tor, next)) {
+                    sh.emit(NetEvent::Info(format!("Adresse Tor indisponible : {e}")));
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                let l = launches.entry(next.me.clone()).or_insert(Launch { down: None, patience: PUBLISH_STUCK });
+                l.down = Some(Instant::now());
+            }
+            Some(_) => std::thread::sleep(Duration::from_millis(250)),
+            // Tout est lancé : simple surveillance, réactive aux nouveaux codes.
+            None => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+fn sync_iroh(sh: &Arc<Shared>, paths: &Paths) {
+    let wanted = wanted_ids(sh);
+    let hide_ip = *paths.iroh.lock().unwrap();
+    let on = hide_ip.is_some() && sh.allowed(Via::Direct);
+    let gone: Vec<Arc<P2p>> = {
+        let mut p = paths.p2p.lock().unwrap();
+        let old: Vec<String> = p.keys().filter(|k| !on || !wanted.iter().any(|i| i.me == **k)).cloned().collect();
+        old.iter().filter_map(|k| p.remove(k)).collect()
+    };
+    for p in gone {
+        p.shutdown();
+    }
+    let Some(hide_ip) = hide_ip.filter(|_| on) else { return };
+    for id in wanted.iter().take(MAX_IROH) {
+        if paths.p2p.lock().unwrap().contains_key(&id.me) {
+            continue;
+        }
+        match P2p::start(id.sk.to_bytes(), hide_ip, acceptor(sh, Via::Direct, id)) {
+            Ok(p) => {
+                let mut map = paths.p2p.lock().unwrap();
+                // Le mode a pu changer pendant le démarrage.
+                if sh.allowed(Via::Direct) {
+                    map.insert(id.me.clone(), Arc::new(p));
+                } else {
+                    drop(map);
+                    p.shutdown();
+                    return;
+                }
+            }
+            Err(e) => {
+                sh.emit(NetEvent::Info(format!("Connexion rapide indisponible : {e}")));
+                return;
+            }
+        }
+    }
 }
 
 impl Net {
+    /// `main` : l'identité présentée aux connexions par adresse ip:port.
     pub fn open(
-        ident: SigningKey,
+        main: Arc<LocalId>,
         ctx: eframe::egui::Context,
         mailbox: Option<Arc<Mutex<Mailbox>>>,
         routes: Routes,
+        ids: Vec<IdSpec>,
     ) -> (Net, Receiver<NetEvent>) {
-        let secret = ident.to_bytes();
         let (tx, rx) = channel();
         let sh = Arc::new(Shared {
             peers: Arc::new(Mutex::new(HashMap::new())),
-            dsa: Arc::new(pq::Dsa::from_identity(&ident)),
-            ident: Arc::new(ident),
+            main,
+            ids: Mutex::new(HashMap::new()),
             events: tx,
             ctx,
             mailbox,
+            mail_peers: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(HashMap::new()),
+            wanted_fetch: Mutex::new(HashSet::new()),
             sink: Arc::new(Mutex::new(None)),
             dialing: Mutex::new(HashSet::new()),
             retry: Mutex::new(HashMap::new()),
             proxy: Mutex::new(routes.proxy),
             tor_only: AtomicBool::new(routes.tor_only),
+            closed: AtomicBool::new(false),
         });
-        let mut net = Net { sh: sh.clone(), p2p: Default::default(), tor: None, error: None, port: Default::default() };
-        if let Some(dir) = routes.tor {
-            match Tor::start(secret, dir, acceptor(&sh, Via::Tor)) {
-                Ok(t) => net.tor = Some(Arc::new(t)),
-                Err(e) => net.error = Some(format!("Tor : {e}")),
+        let mut error = None;
+        let tor = routes.tor.and_then(|dir| match Tor::start(dir) {
+            Ok(t) => Some(Arc::new(t)),
+            Err(e) => {
+                error = Some(format!("Tor : {e}"));
+                None
             }
-        }
-        if let (Some(hide_ip), true) = (routes.iroh, sh.allowed(Via::Direct)) {
-            match P2p::start(secret, hide_ip, acceptor(&sh, Via::Direct)) {
-                Ok(p) => *net.p2p.lock().unwrap() = Some(Arc::new(p)),
-                Err(e) => net.error = Some(e),
-            }
-        }
+        });
+        let paths = Paths { tor, p2p: Default::default(), iroh: Arc::new(Mutex::new(routes.iroh)), sync: Default::default(), again: Default::default() };
+        let net = Net { sh: sh.clone(), paths, error, port: Default::default() };
+        net.set_ids(ids);
         if let (Some(port), true) = (routes.listen, sh.allowed(Via::Inbound)) {
             net.listen(port);
         }
         (net, rx)
+    }
+
+    /// Déclare toutes les identités en service. Celles qui n'y sont plus disparaissent :
+    /// leur adresse s'éteint et leurs connexions sont coupées.
+    pub fn set_ids(&self, specs: Vec<IdSpec>) {
+        {
+            let mut peers = self.sh.peers.lock().unwrap();
+            let mut ids = self.sh.ids.lock().unwrap();
+            let mut next = HashMap::new();
+            let mut fetch = HashSet::new();
+            for s in specs {
+                let me = s.id.me.clone();
+                // Un code qui vient de servir ne redevient pas libre.
+                let allow = match (ids.get(&me).map(|x| &x.allow), s.allow) {
+                    (Some(used @ Allow::Only(_)), Allow::Invite) => used.clone(),
+                    (_, a) => a,
+                };
+                if let Some(b) = s.fetch {
+                    fetch.insert((me.clone(), b));
+                }
+                next.insert(me, Slot { id: s.id, allow, publish: s.publish });
+            }
+            *ids = next;
+            peers.retain(|k, p| match ids.get(&p.me).map(|s| &s.allow) {
+                Some(Allow::Only(set)) => set.contains(k),
+                Some(_) => true,
+                None => false,
+            });
+            self.sh.mail_peers.lock().unwrap().retain(|_, p| ids.contains_key(&p.me));
+            for (k, s) in self.sh.fetching.lock().unwrap().iter() {
+                if let (false, Some(s)) = (fetch.contains(k), s) {
+                    s.close();
+                }
+            }
+            *self.sh.wanted_fetch.lock().unwrap() = fetch;
+        }
+        self.sync_in_background();
+    }
+
+    fn sync_in_background(&self) {
+        self.paths.again.store(true, Ordering::SeqCst);
+        let (sh, paths) = (self.sh.clone(), self.paths.clone());
+        std::thread::spawn(move || sync_paths(&sh, &paths));
     }
 
     /// Ouvre un port pour les connexions par adresse. Il se ferme quand le mode anonyme est activé.
@@ -348,7 +648,7 @@ impl Net {
             Some((l, p))
         });
         let Some((l, p)) = listener else {
-            let _ = self.sh.events.send(NetEvent::Info("Impossible d'ouvrir un port d'écoute.".into()));
+            self.sh.emit(NetEvent::Info("Impossible d'ouvrir un port d'écoute.".into()));
             return;
         };
         *current = Some(p);
@@ -359,7 +659,10 @@ impl Net {
                     Ok((s, from)) => {
                         if s.set_nonblocking(false).is_ok() {
                             let sh = sh.clone();
-                            std::thread::spawn(move || run_conn(Box::new(s), from.to_string(), sh, Via::Inbound, false));
+                            std::thread::spawn(move || {
+                                let me = sh.main.clone();
+                                run_conn(Box::new(s), from.to_string(), sh, Via::Inbound, false, me)
+                            });
                         }
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(150)),
@@ -385,85 +688,124 @@ impl Net {
         if let Some(p) = listen {
             self.listen(p);
         }
-        let Some(hide_ip) = iroh else { return };
-        let (sh, slot) = (self.sh.clone(), self.p2p.clone());
-        std::thread::spawn(move || {
-            if !sh.allowed(Via::Direct) || slot.lock().unwrap().is_some() {
-                return;
-            }
-            match P2p::start(sh.ident.to_bytes(), hide_ip, acceptor(&sh, Via::Direct)) {
-                Ok(p) => {
-                    let mut slot = slot.lock().unwrap();
-                    // Le mode a pu changer, ou un autre démarrage finir avant.
-                    if sh.allowed(Via::Direct) && slot.is_none() {
-                        *slot = Some(Arc::new(p));
-                    } else {
-                        drop(slot);
-                        p.shutdown();
-                    }
-                }
-                Err(e) => {
-                    let _ = sh.events.send(NetEvent::Info(format!("Connexion rapide indisponible : {e}")));
-                }
-            }
-        });
+        *self.paths.iroh.lock().unwrap() = iroh;
+        self.sync_in_background();
     }
 
     /// Coupe iroh et toutes les connexions qui ne sont plus permises.
     fn close_direct(&self) {
         self.sh.cut_forbidden();
-        if let Some(p) = self.p2p.lock().unwrap().take() {
-            // L'arrêt peut prendre 2 s : hors du fil de l'interface.
-            std::thread::spawn(move || p.shutdown());
-        }
+        let all: Vec<Arc<P2p>> = self.paths.p2p.lock().unwrap().drain().map(|(_, p)| p).collect();
+        // L'arrêt peut prendre 2 s : hors du fil de l'interface.
+        std::thread::spawn(move || all.iter().for_each(|p| p.shutdown()));
     }
 
     pub fn tor_status(&self) -> TorStatus {
-        match &self.tor {
+        match &self.paths.tor {
             Some(t) => t.status(),
             None => TorStatus::Failed(self.error.clone().unwrap_or_else(|| "Tor n'a pas démarré".into())),
         }
     }
 
-    /// Se connecte à un code ami (clé) ou à une adresse hôte:port.
+    /// Cette identité est-elle déjà joignable par Tor ?
+    pub fn is_reachable(&self, me: &str) -> bool {
+        self.paths.tor.as_ref().is_some_and(|t| t.is_reachable(me))
+    }
+
+    /// Se connecte, sous l'identité `me`, à un code ami (clé) ou à une adresse hôte:port.
     /// `quiet` : pas de message d'erreur (reconnexions automatiques).
-    pub fn connect(&self, addr: String, quiet: bool) {
+    pub fn connect(&self, me: &Arc<LocalId>, addr: String, quiet: bool) {
         let addr = addr.trim().to_lowercase();
         if addr.is_empty() || self.sh.peers.lock().unwrap().contains_key(&addr) {
             return;
         }
-        if quiet && self.sh.retry.lock().unwrap().get(&addr).is_some_and(|(at, _)| Instant::now() < *at) {
+        if quiet && self.sh.must_wait(&addr) {
             return;
         }
         if !self.sh.dialing.lock().unwrap().insert(addr.clone()) {
             return;
         }
-        let (sh, tor, p2p) = (self.sh.clone(), self.tor.clone(), self.p2p.lock().unwrap().clone());
+        let (sh, paths, me) = (self.sh.clone(), self.paths.clone(), me.clone());
         std::thread::spawn(move || {
-            let res = open_route(&addr, &sh, tor.as_deref(), p2p.as_deref());
+            let res = open_route(&me.me, &addr, &sh, &paths);
             sh.dialing.lock().unwrap().remove(&addr);
             match res {
                 // Le mode a pu changer pendant la tentative.
                 Ok((s, via)) if sh.allowed(via) => {
                     sh.retry.lock().unwrap().remove(&addr);
-                    run_conn(s, addr, sh, via, true)
+                    run_conn(s, addr, sh, via, true, me)
                 }
                 Ok(_) => {}
                 Err(e) => {
                     sh.failed(&addr);
                     if !quiet {
                         let who = if is_key(&addr) { "ce contact".to_string() } else { addr.clone() };
-                        let _ = sh.events.send(NetEvent::Info(format!("Connexion à {who} impossible : {e}")));
-                        sh.ctx.request_repaint();
+                        sh.emit(NetEvent::Info(format!("Connexion à {who} impossible : {e}")));
                     }
                 }
             }
         });
     }
 
+    /// Relance les relèves de courrier voulues qui ne sont pas en cours.
+    pub fn fetch_mail(&self) {
+        let wanted: Vec<(String, String)> = self.sh.wanted_fetch.lock().unwrap().iter().cloned().collect();
+        for job in wanted {
+            let tag = format!("{}@{}", job.0, job.1);
+            let Some(id) = self.sh.ids.lock().unwrap().get(&job.0).map(|s| s.id.clone()) else { continue };
+            if self.sh.must_wait(&tag) {
+                continue;
+            }
+            {
+                let mut f = self.sh.fetching.lock().unwrap();
+                if f.contains_key(&job) {
+                    continue;
+                }
+                f.insert(job.clone(), None);
+            }
+            let (sh, paths) = (self.sh.clone(), self.paths.clone());
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let _ = fetch_loop(&sh, &paths, &id, &job);
+                sh.fetching.lock().unwrap().remove(&job);
+                if t0.elapsed() < Duration::from_secs(60) {
+                    sh.failed(&tag);
+                } else {
+                    sh.retry.lock().unwrap().remove(&tag);
+                }
+            });
+        }
+    }
+
+    /// Dépose une enveloppe dans la première boîte qui l'accepte, sous une identité jetable :
+    /// la boîte ne sait pas qui écrit. Résultat : `NetEvent::Deposited`.
+    pub fn deposit(&self, boxes: Vec<String>, to: String, blob: String, token: String) {
+        let (sh, paths) = (self.sh.clone(), self.paths.clone());
+        std::thread::spawn(move || {
+            let ok = boxes.iter().any(|code| {
+                let wire = Wire::Deposit { to: to.clone(), blob: blob.clone() };
+                matches!(ask(&sh, &paths, code, wire), Some(Wire::Stored { ok: true }))
+            });
+            sh.emit(NetEvent::Deposited { token, ok });
+        });
+    }
+
+    /// Demande à une boîte autonome une adresse réservée à une seule relation.
+    /// Résultat : `NetEvent::BoxAddr`.
+    pub fn new_box_addr(&self, relay: String, me: String) {
+        let (sh, paths) = (self.sh.clone(), self.paths.clone());
+        std::thread::spawn(move || {
+            let addr = match ask(&sh, &paths, &relay, Wire::BoxNew) {
+                Some(Wire::BoxAddr { code }) if is_key(&code) => Some(code),
+                _ => None,
+            };
+            sh.emit(NetEvent::BoxAddr { relay, me, addr });
+        });
+    }
+
     /// Un code ami peut-il servir à se connecter ?
     pub fn reaches_codes(&self) -> bool {
-        self.tor.is_some() || self.p2p.lock().unwrap().is_some()
+        self.paths.tor.is_some() || !self.paths.p2p.lock().unwrap().is_empty()
     }
 
     /// Change le proxy. S'il vient d'être activé, tout ce qui passait en direct est coupé.
@@ -475,12 +817,19 @@ impl Net {
     }
 
     pub fn shutdown(&self) {
+        self.sh.closed.store(true, Ordering::SeqCst);
         self.disconnect_all();
-        let p2p = self.p2p.lock().unwrap().take();
-        if let Some(p) = p2p {
-            p.shutdown();
+        self.sh.mail_peers.lock().unwrap().clear();
+        self.sh.wanted_fetch.lock().unwrap().clear();
+        for s in self.sh.fetching.lock().unwrap().values().flatten() {
+            s.close();
         }
-        if let Some(t) = &self.tor {
+        let all: Vec<Arc<P2p>> = self.paths.p2p.lock().unwrap().drain().map(|(_, p)| p).collect();
+        let stops: Vec<_> = all.into_iter().map(|p| std::thread::spawn(move || p.shutdown())).collect();
+        for s in stops {
+            let _ = s.join();
+        }
+        if let Some(t) = &self.paths.tor {
             t.shutdown();
         }
     }
@@ -523,21 +872,26 @@ impl Net {
     }
 }
 
-/// Ouvre un flux vers `addr` par le premier chemin permis.
-fn open_route(addr: &str, sh: &Shared, tor: Option<&Tor>, p2p: Option<&P2p>) -> Result<(Box<dyn Duplex>, Via), String> {
+/// Ouvre un flux vers `addr`, sous l'identité `me`, par le premier chemin permis.
+fn open_route(me: &str, addr: &str, sh: &Shared, paths: &Paths) -> Result<(Box<dyn Duplex>, Via), String> {
     let by_tor = |r: Result<crate::p2p::LocalStream, String>| r.map(|s| (Box::new(s) as Box<dyn Duplex>, Via::Tor));
-    let no_tor = "Tor n'a pas démarré";
+    let tor = || paths.tor.as_deref().ok_or("Tor n'a pas démarré");
     if is_key(addr) {
+        let p2p = paths.p2p.lock().unwrap().get(me).cloned();
         if let (Some(p), true) = (p2p, sh.allowed(Via::Direct)) {
             if let Ok(s) = p.dial(addr) {
                 return Ok((Box::new(s), Via::Direct));
             }
         }
+        #[cfg(test)]
+        if let (None, Some(s)) = (&paths.tor, fake_tor::dial(addr)) {
+            return Ok((Box::new(s), Via::Tor));
+        }
         // Le contact n'utilise peut-être que Tor.
-        return by_tor(tor.ok_or(no_tor)?.dial_key(addr));
+        return by_tor(tor()?.dial_key(me, addr));
     }
     if sh.tor_only.load(Ordering::SeqCst) {
-        return by_tor(tor.ok_or(no_tor)?.dial_addr(addr));
+        return by_tor(tor()?.dial_addr(me, addr));
     }
     let proxy = sh.proxy.lock().unwrap().clone();
     let via = if proxy.trim().is_empty() { Via::Direct } else { Via::Proxy };
@@ -607,7 +961,8 @@ const HELLO_LEN: usize = 8 + 32 + 32 + pq::EK_LEN + 64;
 
 /// Poignée de main hybride, symétrique (les deux côtés font pareil) : X25519 + ML-KEM-768 pour le secret, Ed25519 + ML-DSA-65 pour l'identité.
 /// Renvoie (clé du pair, clé ML-DSA du pair, chiffreur, déchiffreur).
-fn handshake(s: &mut dyn Duplex, ident: &SigningKey, dsa: &pq::Dsa) -> io::Result<(String, Vec<u8>, Sealer, Sealer)> {
+fn handshake(s: &mut dyn Duplex, me: &LocalId) -> io::Result<(String, Vec<u8>, Sealer, Sealer)> {
+    let (ident, dsa) = (&me.sk, &me.dsa);
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
     let eph = EphemeralSecret::random_from_rng(OsRng);
     let eph_pub = XPublic::from(&eph);
@@ -729,41 +1084,18 @@ fn read_frame(s: &mut dyn Read) -> io::Result<Vec<u8>> {
 /// Un pair envoie au moins un signe de vie toutes les 25 s : sans rien pendant ce délai, il est parti.
 const SILENCE_MAX: Duration = Duration::from_secs(120);
 
-/// Deux connexions avec la même personne (chacun a appelé l'autre) : les deux côtés
-/// gardent celle ouverte par la plus petite clé, sinon chacun couperait celle de l'autre.
 /// Délai pour qu'une connexion croisée remplace celle qui vient de se fermer.
 const CROSSED_GRACE: Duration = Duration::from_secs(10);
 
+/// Deux connexions avec la même personne (chacun a appelé l'autre) : les deux côtés
+/// gardent celle ouverte par la plus petite clé, sinon chacun couperait celle de l'autre.
 fn keep_new(me: &str, peer: &str, old_dialed: bool, new_dialed: bool) -> bool {
     old_dialed == new_dialed || new_dialed == (me < peer)
 }
 
-fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dialed: bool) {
-    let _ = s.read_timeout(Some(Duration::from_secs(60)));
-    let (key, peer_vk, mut sealer, mut opener) = match handshake(s.as_mut(), &sh.ident, &sh.dsa) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = sh.events.send(NetEvent::Info(format!("Poignée de main refusée : {e}")));
-            sh.ctx.request_repaint();
-            return;
-        }
-    };
-    let _ = s.read_timeout(Some(SILENCE_MAX));
-    let (tx, rx) = channel::<Wire>();
-    let conn_id = CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    {
-        let mut p = sh.peers.lock().unwrap();
-        // Vérifié sous le verrou : activer le mode anonyme ne laisse passer aucune connexion en cours.
-        if !sh.allowed(via) {
-            return;
-        }
-        let me = crypto::public_hex(&sh.ident);
-        if p.get(&key).is_some_and(|old| !keep_new(&me, &key, old.dialed, dialed)) {
-            return;
-        }
-        p.insert(key.clone(), Peer { id: conn_id, tx, via, dialed });
-    }
-    let Ok(mut ws) = s.clone_box() else { return };
+/// Fil d'écriture : chiffre et envoie, avec un signe de vie régulier.
+/// Lâcher l'expéditeur ferme la connexion.
+fn spawn_writer(mut ws: Box<dyn Duplex>, mut sealer: Sealer, rx: Receiver<Wire>) {
     std::thread::spawn(move || loop {
         let w = match rx.recv_timeout(Duration::from_secs(25)) {
             Ok(w) => w,
@@ -781,72 +1113,226 @@ fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dia
             break;
         }
     });
+}
+
+fn read_wire(s: &mut dyn Duplex, opener: &mut Sealer) -> Option<(usize, Option<Wire>)> {
+    let f = read_frame(s).ok()?;
+    let pt = opener.open(&f)?;
+    Some((f.len(), serde_json::from_slice::<Wire>(&pt).ok()))
+}
+
+/// Ouvre une connexion chiffrée vers une boîte aux lettres.
+fn open_box(sh: &Shared, paths: &Paths, me: &LocalId, code: &str) -> Option<(Box<dyn Duplex>, Sender<Wire>, Sealer)> {
+    #[cfg(test)]
+    let t0 = Instant::now();
+    let route = open_route(&me.me, code, sh, paths);
+    #[cfg(test)]
+    if let Err(e) = &route {
+        eprintln!("boîte injoignable en {:?} : {e}", t0.elapsed());
+    }
+    let (mut s, via) = route.ok()?;
+    let _ = s.read_timeout(Some(Duration::from_secs(60)));
+    let hs = handshake(s.as_mut(), me);
+    #[cfg(test)]
+    if let Err(e) = &hs {
+        eprintln!("poignée de main avec la boîte ratée en {:?} : {e}", t0.elapsed());
+    }
+    let (key, _, sealer, opener) = hs.ok()?;
+    if (is_key(code) && key != code) || !sh.allowed(via) {
+        return None;
+    }
+    let (tx, rx) = channel();
+    spawn_writer(s.clone_box().ok()?, sealer, rx);
+    Some((s, tx, opener))
+}
+
+/// Pose une question à une boîte aux lettres, sous une identité jetable. Tor échoue parfois :
+/// trois essais. Un dépôt en double est sans effet.
+fn ask(sh: &Shared, paths: &Paths, code: &str, wire: Wire) -> Option<Wire> {
+    (0..3).find_map(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        if sh.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        ask_once(sh, paths, code, wire.clone())
+    })
+}
+
+fn ask_once(sh: &Shared, paths: &Paths, code: &str, wire: Wire) -> Option<Wire> {
+    let (mut s, tx, mut opener) = open_box(sh, paths, &LocalId::random(), code)?;
+    tx.send(wire).ok()?;
+    let end = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < end {
+        match read_wire(s.as_mut(), &mut opener)?.1 {
+            Some(w @ (Wire::Stored { .. } | Wire::BoxAddr { .. })) => return Some(w),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reste connecté à la boîte `job.1` et reçoit le courrier de l'identité `id`.
+fn fetch_loop(sh: &Shared, paths: &Paths, id: &LocalId, job: &(String, String)) -> Option<()> {
+    let (mut s, tx, mut opener) = open_box(sh, paths, id, &job.1)?;
+    let _ = s.read_timeout(Some(SILENCE_MAX));
+    sh.fetching.lock().unwrap().insert(job.clone(), Some(s.clone_box().ok()?));
+    if !sh.wanted_fetch.lock().unwrap().contains(job) {
+        return None;
+    }
+    tx.send(Wire::Fetch).ok()?;
+    let mut flood = Flood::new();
+    loop {
+        let (len, w) = read_wire(s.as_mut(), &mut opener)?;
+        if !flood.allow(len) {
+            return None;
+        }
+        if let Some(Wire::Mail { blobs }) = w {
+            let ids = blobs.iter().map(|b| blob_id(b)).collect();
+            sh.emit(NetEvent::Mail { me: id.me.clone(), blobs });
+            tx.send(Wire::MailAck { ids }).ok()?;
+        }
+    }
+}
+
+/// Sert quelqu'un qui n'est pas un contact : il peut déposer du courrier scellé ou relever le sien,
+/// rien d'autre. L'interface n'en sait rien, et lui n'apprend rien sur moi.
+fn serve_mail(mut s: Box<dyn Duplex>, key: String, me: String, via: Via, sealer: Sealer, mut opener: Sealer, sh: Arc<Shared>) {
+    let _ = s.read_timeout(Some(SILENCE_MAX));
+    let (tx, rx) = channel::<Wire>();
+    let Ok(ws) = s.clone_box() else { return };
+    spawn_writer(ws, sealer, rx);
+    let id = CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let mut flood = Flood::new();
+    while let Some((len, w)) = read_wire(s.as_mut(), &mut opener) {
+        if !flood.allow(len) || !sh.allowed(via) {
+            break;
+        }
+        match w {
+            Some(Wire::Deposit { to, blob }) => {
+                let ok = to != key && sh.store_mail(&to, blob);
+                let _ = tx.send(Wire::Stored { ok });
+            }
+            Some(Wire::Fetch) => {
+                let p = MailPeer { id, tx: tx.clone(), me: me.clone(), via };
+                sh.mail_peers.lock().unwrap().insert(key.clone(), p);
+                sh.hand_over(&key, &tx);
+            }
+            Some(Wire::MailAck { ids }) => sh.mail_received(&key, &ids),
+            _ => {}
+        }
+        if !sh.ids.lock().unwrap().contains_key(&me) {
+            break;
+        }
+    }
+    let mut m = sh.mail_peers.lock().unwrap();
+    if m.get(&key).is_some_and(|p| p.id == id) {
+        m.remove(&key);
+    }
+}
+
+fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dialed: bool, me: Arc<LocalId>) {
+    let _ = s.read_timeout(Some(Duration::from_secs(60)));
+    let (key, peer_vk, sealer, mut opener) = match handshake(s.as_mut(), &me) {
+        Ok(v) => v,
+        Err(e) => {
+            sh.emit(NetEvent::Info(format!("Poignée de main refusée : {e}")));
+            return;
+        }
+    };
+    if dialed && is_key(&addr) && key != addr {
+        sh.emit(NetEvent::Info("Connexion refusée : ce n'est pas la personne attendue.".into()));
+        return;
+    }
+    let (tx, rx) = channel::<Wire>();
+    let conn_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let full = {
+        let mut p = sh.peers.lock().unwrap();
+        // Vérifié sous le verrou : activer le mode anonyme ne laisse passer aucune connexion en cours.
+        if !sh.allowed(via) {
+            return;
+        }
+        let mut ids = sh.ids.lock().unwrap();
+        // Mes identités ne se parlent pas entre elles, et une personne connue sous l'une
+        // d'elles ne peut pas se présenter à une autre.
+        let elsewhere = ids.contains_key(&key)
+            || ids.iter().any(|(m, x)| *m != me.me && matches!(&x.allow, Allow::Only(k) if k.contains(&key)))
+            || p.get(&key).is_some_and(|old| old.me != me.me);
+        let Some(slot) = ids.get_mut(&me.me).filter(|_| !elsewhere) else { return };
+        let full = dialed
+            || match &slot.allow {
+                Allow::Open => true,
+                Allow::Invite => {
+                    slot.allow = Allow::Only([key.clone()].into());
+                    true
+                }
+                Allow::Only(k) => k.contains(&key),
+                Allow::Mail => false,
+            };
+        if full {
+            if p.get(&key).is_some_and(|old| !keep_new(&me.me, &key, old.dialed, dialed)) {
+                return;
+            }
+            p.insert(key.clone(), Peer { id: conn_id, tx: tx.clone(), via, dialed, me: me.me.clone() });
+        }
+        full
+    };
+    if !full {
+        if sh.mailbox.is_some() {
+            serve_mail(s, key, me.me.clone(), via, sealer, opener, sh);
+        }
+        return;
+    }
+    let _ = s.read_timeout(Some(SILENCE_MAX));
+    let Ok(ws) = s.clone_box() else { return };
+    // Seul `peers` garde l'expéditeur : l'en retirer ferme la connexion.
+    drop(tx);
+    spawn_writer(ws, sealer, rx);
     sh.retry.lock().unwrap().remove(&key);
     let opened = Instant::now();
-    let _ = sh.events.send(NetEvent::Connected { key: key.clone(), addr, pq: peer_vk });
-    sh.ctx.request_repaint();
-    let send_to = |who: &str, w: Wire| {
-        if let Some(p) = sh.peers.lock().unwrap().get(who) {
+    sh.emit(NetEvent::Connected { me: me.me.clone(), key: key.clone(), addr, pq: peer_vk });
+    let reply = |w: Wire| {
+        if let Some(p) = sh.peers.lock().unwrap().get(&key) {
             let _ = p.tx.send(w);
         }
     };
     // Protection contre l'inondation : un pair qui envoie trop (trames ou octets) est coupé.
     let mut flood = Flood::new();
-    while let Ok(f) = read_frame(s.as_mut()) {
-        if !flood.allow(f.len()) {
-            let _ = sh.events.send(NetEvent::Info(format!(
+    while let Some((len, wire)) = read_wire(s.as_mut(), &mut opener) {
+        if !flood.allow(len) {
+            sh.emit(NetEvent::Info(format!(
                 "Connexion coupée : {} envoyait beaucoup trop de données (protection contre l'inondation).",
                 crypto::fingerprint(&key)
             )));
-            sh.ctx.request_repaint();
             break;
         }
-        let Some(pt) = opener.open(&f) else { break };
-        match serde_json::from_slice::<Wire>(&pt) {
-            Ok(Wire::Ping) => {}
-            Ok(Wire::Audio { room, seq, data }) => {
+        match wire {
+            None | Some(Wire::Ping) => {}
+            Some(Wire::Audio { room, seq, data }) => {
                 if let Some(f) = sh.sink.lock().unwrap().as_ref() {
                     f(&key, &room, seq, &data);
                 }
             }
-            Ok(Wire::Deposit { to, blob }) => {
-                let Some(mb) = &sh.mailbox else { continue };
-                if to == key {
-                    continue;
+            Some(Wire::Deposit { to, blob }) => {
+                if to != key {
+                    let ok = sh.store_mail(&to, blob);
+                    reply(Wire::Stored { ok });
                 }
-                let online = sh.peers.lock().unwrap().contains_key(&to);
-                if online {
-                    // Destinataire connecté à cette boîte : remise immédiate.
-                    send_to(&to, Wire::Mail { blobs: vec![blob] });
-                } else {
-                    mb.lock().unwrap().deposit(&to, blob);
-                }
-                sh.ctx.request_repaint();
             }
-            Ok(Wire::Fetch) => {
-                let Some(mb) = &sh.mailbox else { continue };
-                let blobs = mb.lock().unwrap().take(&key);
-                // Paquets de CHUNK enveloppes au plus, et de 8 Mo au plus.
-                let mut batch: Vec<String> = vec![];
-                let mut bytes = 0;
-                for b in blobs {
-                    if !batch.is_empty() && (batch.len() >= CHUNK || bytes + b.len() > 8 * 1024 * 1024) {
-                        send_to(&key, Wire::Mail { blobs: std::mem::take(&mut batch) });
-                        bytes = 0;
-                    }
-                    bytes += b.len();
-                    batch.push(b);
+            Some(Wire::Fetch) => {
+                let tx = sh.peers.lock().unwrap().get(&key).map(|p| p.tx.clone());
+                if let Some(tx) = tx {
+                    sh.hand_over(&key, &tx);
                 }
-                if !batch.is_empty() {
-                    send_to(&key, Wire::Mail { blobs: batch });
-                }
-                sh.ctx.request_repaint();
             }
-            Ok(wire) => {
-                let _ = sh.events.send(NetEvent::Wire { key: key.clone(), wire });
-                sh.ctx.request_repaint();
+            Some(Wire::MailAck { ids }) => sh.mail_received(&key, &ids),
+            Some(Wire::Mail { blobs }) => {
+                let ids = blobs.iter().map(|b| blob_id(b)).collect();
+                sh.emit(NetEvent::Mail { me: me.me.clone(), blobs });
+                reply(Wire::MailAck { ids });
             }
-            Err(_) => {}
+            Some(wire) => sh.emit(NetEvent::Wire { key: key.clone(), wire }),
         }
     }
     {
@@ -860,8 +1346,7 @@ fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dia
             // Coupée exprès (blocage, mode anonyme) : on le signale tout de suite.
             None => {
                 drop(p);
-                let _ = sh.events.send(NetEvent::Disconnected { key });
-                sh.ctx.request_repaint();
+                sh.emit(NetEvent::Disconnected { key });
                 return;
             }
         }
@@ -877,13 +1362,76 @@ fn run_conn(mut s: Box<dyn Duplex>, addr: String, sh: Arc<Shared>, via: Via, dia
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let _ = sh.events.send(NetEvent::Disconnected { key });
-    sh.ctx.request_repaint();
+    sh.emit(NetEvent::Disconnected { key });
+}
+
+/// Faux réseau Tor en mémoire, pour les tests : chaque adresse mène à son propriétaire.
+#[cfg(test)]
+mod fake_tor {
+    use super::*;
+    type Book = Mutex<HashMap<String, (std::sync::Weak<Shared>, crate::p2p::OnConn)>>;
+    static BOOK: std::sync::OnceLock<Book> = std::sync::OnceLock::new();
+
+    pub fn publish(sh: &Arc<Shared>, ids: &[Arc<LocalId>]) {
+        let mut b = BOOK.get_or_init(Default::default).lock().unwrap();
+        b.retain(|_, (w, _)| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(sh)));
+        for id in ids {
+            b.insert(id.me.clone(), (Arc::downgrade(sh), acceptor(sh, Via::Tor, id)));
+        }
+    }
+
+    pub fn dial(key: &str) -> Option<crate::p2p::LocalStream> {
+        let on_conn = {
+            let b = BOOK.get()?.lock().unwrap();
+            let (sh, f) = b.get(key)?;
+            if sh.upgrade()?.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            f.clone()
+        };
+        let (mine, theirs) = crate::p2p::local_pair().ok()?;
+        std::thread::spawn(move || on_conn(theirs, String::new()));
+        Some(mine)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+
+    /// Une seule identité, ouverte à tous.
+    fn open_one(
+        ident: SigningKey,
+        ctx: eframe::egui::Context,
+        mailbox: Option<Arc<Mutex<Mailbox>>>,
+        routes: Routes,
+    ) -> (Net, Receiver<NetEvent>) {
+        let id = LocalId::new(ident);
+        let n = Net::open(id.clone(), ctx, mailbox, routes, vec![spec(&id, Allow::Open)]);
+        n.0.settle();
+        n
+    }
+
+    fn spec(id: &Arc<LocalId>, allow: Allow) -> IdSpec {
+        IdSpec { id: id.clone(), allow, publish: true, fetch: None }
+    }
+
+    impl Net {
+        /// Attend la fin de la mise à jour des adresses.
+        fn settle(&self) {
+            // Avec Tor, la mise en ligne continue en arrière-plan : inutile de l'attendre.
+            while self.paths.tor.is_none() && (self.paths.again.load(Ordering::SeqCst) || self.paths.sync.try_lock().is_err()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn iroh_on(&self) -> bool {
+            !self.paths.p2p.lock().unwrap().is_empty()
+        }
+        fn dial_main(&self, addr: String, quiet: bool) {
+            self.connect(&self.sh.main.clone(), addr, quiet);
+        }
+    }
 
     /// Sans Tor, comme avant.
     fn start(
@@ -894,7 +1442,7 @@ mod tests {
         mailbox: Option<Arc<Mutex<Mailbox>>>,
         iroh: Option<bool>,
     ) -> (Net, Receiver<NetEvent>) {
-        Net::open(ident, ctx, mailbox, Routes { listen, proxy, iroh, tor: None, tor_only: false })
+        open_one(ident, ctx, mailbox, Routes { listen, proxy, iroh, tor: None, tor_only: false })
     }
 
     fn wait<T>(rx: &Receiver<NetEvent>, f: impl FnMut(NetEvent) -> Option<T>) -> T {
@@ -923,7 +1471,7 @@ mod tests {
         // Laisser B s'annoncer auprès de son relais.
         std::thread::sleep(Duration::from_secs(4));
         let t0 = std::time::Instant::now();
-        na.connect(crypto::public_hex(&b), false);
+        na.dial_main(crypto::public_hex(&b), false);
         let key = wait(&arx, |e| match e {
             NetEvent::Connected { key, .. } => Some(key),
             NetEvent::Info(m) => panic!("{m}"),
@@ -973,10 +1521,10 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = l.local_addr().unwrap().to_string();
         let (n, rx) = start(crypto::new_identity(), Default::default(), None, proxy, None, Some(true));
-        assert!(!n.p2p.lock().unwrap().is_some());
-        n.connect(crypto::public_hex(&crypto::new_identity()), false);
+        assert!(!n.iroh_on());
+        n.dial_main(crypto::public_hex(&crypto::new_identity()), false);
         assert!(info(&rx).contains("impossible"));
-        n.connect("exemple.onion:47800".into(), false);
+        n.dial_main("exemple.onion:47800".into(), false);
         let (mut s, _) = l.accept().unwrap();
         let mut hello = [0u8; 3];
         s.read_exact(&mut hello).unwrap();
@@ -996,7 +1544,7 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let (a, _arx) = start(crypto::new_identity(), ctx.clone(), Some(48650), String::new(), None, None);
         let (b, brx) = start(crypto::new_identity(), ctx, None, String::new(), None, None);
-        b.connect(format!("127.0.0.1:{}", a.port().unwrap()), false);
+        b.dial_main(format!("127.0.0.1:{}", a.port().unwrap()), false);
         wait(&brx, |e| matches!(e, NetEvent::Connected { .. }).then_some(()));
         b.set_proxy("127.0.0.1:9050");
         wait(&brx, |e| matches!(e, NetEvent::Disconnected { .. }).then_some(()));
@@ -1007,10 +1555,10 @@ mod tests {
     #[ignore]
     fn enabling_proxy_stops_p2p() {
         let (n, rx) = start(crypto::new_identity(), Default::default(), None, String::new(), None, Some(true));
-        assert!(n.p2p.lock().unwrap().is_some());
+        assert!(n.iroh_on());
         n.set_proxy("127.0.0.1:9050");
-        assert!(!n.p2p.lock().unwrap().is_some());
-        n.connect(crypto::public_hex(&crypto::new_identity()), false);
+        assert!(!n.iroh_on());
+        n.dial_main(crypto::public_hex(&crypto::new_identity()), false);
         assert!(info(&rx).contains("impossible"));
     }
 
@@ -1020,15 +1568,15 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let (a, _arx) = start(crypto::new_identity(), ctx.clone(), Some(48690), String::new(), None, None);
         let routes = Routes { listen: Some(48720), proxy: String::new(), iroh: Some(true), tor: None, tor_only: true };
-        let (b, brx) = Net::open(crypto::new_identity(), ctx, None, routes);
-        assert!(b.port().is_none() && b.p2p.lock().unwrap().is_none());
+        let (b, brx) = open_one(crypto::new_identity(), ctx, None, routes);
+        assert!(b.port().is_none() && !b.iroh_on());
         // Sans Tor disponible : refus, jamais de repli en direct.
         let addr = format!("127.0.0.1:{}", a.port().unwrap());
-        b.connect(addr.clone(), false);
+        b.dial_main(addr.clone(), false);
         assert!(info(&brx).contains("impossible"));
         b.set_tor_only(false, None, Some(48720));
         let port = b.port().unwrap();
-        b.connect(addr, false);
+        b.dial_main(addr, false);
         wait(&brx, |e| matches!(e, NetEvent::Connected { .. }).then_some(()));
         b.set_tor_only(true, None, None);
         wait(&brx, |e| matches!(e, NetEvent::Disconnected { .. }).then_some(()));
@@ -1049,8 +1597,8 @@ mod tests {
         let (x, y) = (crypto::new_identity(), crypto::new_identity());
         let (a, arx) = start(x, ctx.clone(), Some(48750), String::new(), None, None);
         let (b, brx) = start(y, ctx, Some(48780), String::new(), None, None);
-        a.connect(format!("127.0.0.1:{}", b.port().unwrap()), true);
-        b.connect(format!("127.0.0.1:{}", a.port().unwrap()), true);
+        a.dial_main(format!("127.0.0.1:{}", b.port().unwrap()), true);
+        b.dial_main(format!("127.0.0.1:{}", a.port().unwrap()), true);
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!((a.sh.peers.lock().unwrap().len(), b.sh.peers.lock().unwrap().len()), (1, 1));
         // Même plus tard, aucun départ n'est annoncé à tort.
@@ -1070,8 +1618,8 @@ mod tests {
         let (xk, yk) = (crypto::public_hex(&x), crypto::public_hex(&y));
         let routes = || Routes { listen: Some(48810), proxy: String::new(), iroh: Some(true), tor: Some(TorDir::Temporary), tor_only: true };
         let t0 = Instant::now();
-        let (a, arx) = Net::open(x, ctx.clone(), None, routes());
-        let (b, brx) = Net::open(y, ctx, None, routes());
+        let (a, arx) = open_one(x, ctx.clone(), None, routes());
+        let (b, brx) = open_one(y, ctx, None, routes());
         assert!(a.error.is_none() && b.error.is_none(), "{:?} {:?}", a.error, b.error);
         while b.tor_status() != TorStatus::Ready || a.tor_status() != TorStatus::Ready {
             assert!(t0.elapsed() < Duration::from_secs(240), "{:?} {:?}", a.tor_status(), b.tor_status());
@@ -1081,7 +1629,7 @@ mod tests {
         let t1 = Instant::now();
         // Comme dans l'app : on insiste tant que l'annuaire onion n'est pas à jour.
         let key = loop {
-            a.connect(yk.clone(), false);
+            a.dial_main(yk.clone(), false);
             let r = wait_for(&arx, 150, |e| match e {
                 NetEvent::Connected { key, .. } => Some(Ok(key)),
                 NetEvent::Info(m) => Some(Err(m)),
@@ -1116,6 +1664,75 @@ mod tests {
         b.shutdown();
     }
 
+    /// Vrai réseau Tor : huit identités sur un seul programme, chacune avec son adresse, et du courrier
+    /// déposé sous une identité jetable puis relevé (demande internet).
+    #[test]
+    #[ignore]
+    fn tor_many_identities() {
+                let ctx = eframe::egui::Context::default();
+        let routes = || Routes { listen: None, proxy: String::new(), iroh: None, tor: Some(TorDir::Temporary), tor_only: true };
+        let ids: Vec<_> = (0..8).map(|_| LocalId::random()).collect();
+        let guests: Vec<_> = (0..8).map(|_| LocalId::random()).collect();
+        let only = |k: &LocalId| Allow::Only([k.me.clone()].into());
+        let t0 = Instant::now();
+        let mb = Arc::new(Mutex::new(Mailbox::default()));
+        let mut specs = vec![spec(&ids[0], Allow::Invite)];
+        specs.extend((1..8).map(|i| spec(&ids[i], only(&guests[i]))));
+        let (host, hrx) = Net::open(LocalId::random(), ctx.clone(), Some(mb), routes(), specs);
+        // Les invités appellent, chacun sous sa propre identité, sans être joignables eux-mêmes.
+        let silent = |i: usize| IdSpec { publish: false, ..spec(&guests[i], only(&ids[i])) };
+        let (guest, grx) = Net::open(LocalId::random(), ctx, None, routes(), (0..8).map(silent).collect());
+        let mut done = HashSet::new();
+        while done.len() < 8 {
+            assert!(t0.elapsed() < Duration::from_secs(300), "{} sur 8 : {:#?}", done.len(), host.paths.tor.as_ref().unwrap().states());
+            for i in (0..8).filter(|i| !done.contains(i)) {
+                guest.connect(&guests[i], ids[i].me.clone(), false);
+            }
+            let end = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < end {
+                if let Ok(NetEvent::Connected { me, key, .. }) = grx.recv_timeout(Duration::from_millis(100)) {
+                    let i = guests.iter().position(|g| g.me == me).unwrap();
+                    assert_eq!(key, ids[i].me);
+                    done.insert(i);
+                    eprintln!("{} identité(s) jointe(s) après {:?}", done.len(), t0.elapsed());
+                }
+            }
+        }
+        for _ in 0..8 {
+            let (me, key) = wait_for(&hrx, 30, |e| match e {
+                NetEvent::Connected { me, key, .. } => Some((me, key)),
+                _ => None,
+            });
+            assert_eq!(ids.iter().position(|x| x.me == me), guests.iter().position(|x| x.me == key));
+        }
+        // Lettre pour `u`, une identité que la boîte n'a jamais vue.
+        let u = &LocalId::random();
+        let t2 = Instant::now();
+        guest.deposit(vec![ids[1].me.clone()], u.me.clone(), "enveloppe".into(), "x".into());
+        assert!(wait_for(&grx, 150, |e| match e {
+            NetEvent::Deposited { ok, .. } => Some(ok),
+            _ => None,
+        }));
+        eprintln!("lettre déposée par Tor en {:?}", t2.elapsed());
+        let t3 = Instant::now();
+        let mut s = spec(u, Allow::Mail);
+        s.fetch = Some(ids[1].me.clone());
+        s.publish = false;
+        guest.set_ids(vec![s]);
+        // Comme dans l'app : on relance régulièrement.
+        let got = loop {
+            assert!(t3.elapsed() < Duration::from_secs(200), "lettre jamais relevée : {:?}", host.paths.tor.as_ref().unwrap().states());
+            guest.fetch_mail();
+            if let Ok(NetEvent::Mail { me, blobs }) = grx.recv_timeout(Duration::from_secs(1)) {
+                break (me, blobs);
+            }
+        };
+        assert_eq!(got, (u.me.clone(), vec!["enveloppe".to_string()]));
+        eprintln!("lettre relevée par Tor en {:?}", t3.elapsed());
+        host.shutdown();
+        guest.shutdown();
+    }
+
     /// A dépose un message pour B absent ; B se connecte plus tard et le relève.
     #[test]
     fn mailbox_offline_delivery() {
@@ -1127,7 +1744,7 @@ mod tests {
         let b = crypto::new_identity();
         let b_pub = crypto::public_hex(&b);
         let (na, arx) = start(a.clone(), ctx.clone(), None, String::new(), None, None);
-        na.connect(addr.clone(), false);
+        na.dial_main(addr.clone(), false);
         let relay_key = wait(&arx, |e| match e {
             NetEvent::Connected { key, .. } => Some(key),
             _ => None,
@@ -1143,14 +1760,14 @@ mod tests {
         assert_eq!(relay.mailbox_stats(), (1, 1));
         // B arrive et relève son courrier.
         let (nb, brx) = start(b.clone(), ctx, None, String::new(), None, None);
-        nb.connect(addr, false);
+        nb.dial_main(addr, false);
         let rk = wait(&brx, |e| match e {
             NetEvent::Connected { key, .. } => Some(key),
             _ => None,
         });
         nb.send(&rk, Wire::Fetch);
         let blobs = wait(&brx, |e| match e {
-            NetEvent::Wire { wire: Wire::Mail { blobs }, .. } => Some(blobs),
+            NetEvent::Mail { blobs, .. } => Some(blobs),
             _ => None,
         });
         let a_vk = a_dsa.vk().to_vec();
@@ -1160,6 +1777,11 @@ mod tests {
         assert!(crate::mailbox::open(&b, &crate::pq::identity_dk(&b), &blobs[0], &|_| Some(other.clone())).is_none());
         assert_eq!(from, crypto::public_hex(&a));
         assert!(json.contains("coucou"));
+        // Réception confirmée : la boîte efface l'enveloppe.
+        let end = Instant::now() + Duration::from_secs(5);
+        while relay.mailbox_stats().0 > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(relay.mailbox_stats(), (0, 0));
     }
 
@@ -1185,10 +1807,11 @@ mod tests {
         let a = crypto::new_identity();
         let b = crypto::new_identity();
         let (a_pub, b_pub) = (crypto::public_hex(&a), crypto::public_hex(&b));
-        let b_vk = pq::Dsa::from_identity(&b).vk().to_vec();
+        let (a, b) = (LocalId::new(a), LocalId::new(b));
+        let b_vk = b.dsa.vk().to_vec();
         let t = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let (peer, vk, mut tx, _rx) = handshake(&mut s as &mut dyn Duplex, &b, &pq::Dsa::from_identity(&b)).unwrap();
+            let (peer, vk, mut tx, _rx) = handshake(&mut s as &mut dyn Duplex, &b).unwrap();
             assert_eq!(peer, a_pub);
             assert_eq!(vk.len(), pq::VK_LEN);
             let ct = tx.seal(b"secret");
@@ -1196,8 +1819,7 @@ mod tests {
             s.write_all(&ct).unwrap();
         });
         let mut s = TcpStream::connect(addr).unwrap();
-        let a_dsa = pq::Dsa::from_identity(&a);
-        let (peer, vk, _tx, mut rx) = handshake(&mut s as &mut dyn Duplex, &a, &a_dsa).unwrap();
+        let (peer, vk, _tx, mut rx) = handshake(&mut s as &mut dyn Duplex, &a).unwrap();
         assert_eq!(vk, b_vk);
         assert_eq!(peer, b_pub);
         let f = read_frame(&mut s as &mut dyn Read).unwrap();

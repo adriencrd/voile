@@ -77,6 +77,47 @@ pub struct Space {
     pub members: BTreeMap<String, String>,
     #[serde(default)]
     pub host: Option<String>,
+    /// Clé secrète de mon identité dans cet espace (vide : ancienne identité commune).
+    #[serde(default)]
+    pub me: String,
+    /// Pseudonyme montré ici, sans photo ni description (vide : mon profil).
+    #[serde(default)]
+    pub alias: String,
+    /// Anciennes clés de l'espace : sert au propriétaire à remettre la nouvelle aux membres absents.
+    #[serde(default)]
+    pub old_ids: Vec<String>,
+    /// Personnes exclues.
+    #[serde(default)]
+    pub banned: BTreeSet<String>,
+    #[serde(default)]
+    pub mail: MailRoute,
+    /// Boîtes annoncées par les membres.
+    #[serde(default)]
+    pub boxes: BTreeMap<String, Vec<String>>,
+}
+
+/// Où une relation (contact ou espace) relève son courrier.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct MailRoute {
+    /// Adresse de la boîte, connue de cette seule relation.
+    #[serde(default)]
+    pub addr: String,
+    /// D'où elle vient : code d'une boîte autonome, ou clé du contact qui la tient.
+    #[serde(default)]
+    pub src: String,
+}
+
+/// Code ami à usage unique, pas encore utilisé.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FriendInvite {
+    /// Clé secrète de l'identité réservée à cette personne.
+    pub me: String,
+    /// Pour qui (visible de moi seul).
+    #[serde(default)]
+    pub nick: String,
+    #[serde(default)]
+    pub alias: String,
+    pub created: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,6 +132,27 @@ pub struct Contact {
     pub dm: Vec<Message>,
     #[serde(skip)]
     pub unread: bool,
+    /// Clé secrète de l'identité que cette personne connaît (vide : ancienne identité commune).
+    #[serde(default)]
+    pub me: String,
+    /// Pseudonyme montré à cette personne, sans photo ni description (vide : mon profil).
+    #[serde(default)]
+    pub alias: String,
+    /// Nom que je lui donne (visible de moi seul).
+    #[serde(default)]
+    pub nick: String,
+    /// Dernière connexion (heure Unix).
+    #[serde(default)]
+    pub last_seen: i64,
+    /// Elle garde du courrier pour les autres.
+    #[serde(default)]
+    pub serves: bool,
+    /// Où je relève ce qu'elle m'envoie en mon absence.
+    #[serde(default)]
+    pub mail: MailRoute,
+    /// Où déposer ce que je lui envoie en son absence.
+    #[serde(default)]
+    pub boxes: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -102,8 +164,6 @@ pub struct Settings {
     pub port: u16,
     /// Proxy SOCKS5 pour les connexions sortantes (ex. Tor : 127.0.0.1:9050).
     pub proxy: String,
-    /// Adresse à mettre dans les invitations (vide = adresse locale détectée).
-    pub public_addr: String,
     /// Durée de vie par défaut des messages, en secondes (0 = sans limite).
     pub timer_secs: i64,
     /// Garder du courrier scellé pour ses contacts absents.
@@ -144,14 +204,33 @@ fn default_vad() -> f32 {
     crate::audio::DEFAULT_VAD_DB
 }
 
+impl Contact {
+    pub fn new(key: &str, name: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            name: name.to_string(),
+            addr: None,
+            verified: false,
+            dm: vec![],
+            unread: false,
+            me: String::new(),
+            alias: String::new(),
+            nick: String::new(),
+            last_seen: 0,
+            serves: false,
+            mail: MailRoute::default(),
+            boxes: vec![],
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             keep_history: false,
-            listen: true,
+            listen: false,
             port: 47800,
             proxy: String::new(),
-            public_addr: String::new(),
             timer_secs: 0,
             serve_mailbox: true,
             relays: vec![],
@@ -202,6 +281,12 @@ pub struct Profile {
     /// Personnes bloquées : connexions refusées, messages ignorés.
     #[serde(default)]
     pub blocked: BTreeSet<String>,
+    /// Codes amis à usage unique en attente.
+    #[serde(default)]
+    pub invites: Vec<FriendInvite>,
+    /// Derniers messages privés reçus, pour ne pas afficher deux fois un message renvoyé.
+    #[serde(default)]
+    pub seen: Vec<String>,
 }
 
 fn default_status() -> String {
@@ -235,7 +320,8 @@ pub fn save(profile: &Profile, key: &[u8; 32], salt: &[u8; 16]) -> Result<(), St
             }
         }
         for c in &mut p.contacts {
-            c.dm.clear();
+            // Ce qui n'est pas encore arrivé est gardé, sinon fermer Voile le perdrait.
+            c.dm.retain(|m| m.pending);
         }
     }
     let json = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
@@ -269,13 +355,40 @@ pub fn load(pass: &str) -> Result<(Profile, [u8; 32], [u8; 16]), String> {
     Ok((p, key, salt))
 }
 
+fn mail_path() -> PathBuf {
+    vault_path().with_file_name("courrier.bin")
+}
+
+/// Courrier gardé pour les autres : déjà scellé, chiffré une seconde fois pour cacher les destinataires.
+pub fn save_mail(mb: &crate::mailbox::Mailbox, key: &[u8; 32]) {
+    if let Ok(json) = serde_json::to_vec(mb) {
+        let path = mail_path();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, crypto::vault_seal(key, &json)).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn load_mail(key: &[u8; 32]) -> crate::mailbox::Mailbox {
+    std::fs::read(mail_path())
+        .ok()
+        .and_then(|d| crypto::vault_open(key, &d))
+        .and_then(|j| serde_json::from_slice(&j).ok())
+        .unwrap_or_default()
+}
+
 /// Écrase le coffre avec du bruit puis le supprime.
 pub fn wipe() {
-    let path = vault_path();
+    wipe_file(vault_path());
+    wipe_file(mail_path());
+    let _ = std::fs::remove_dir_all(tor_dir());
+}
+
+fn wipe_file(path: PathBuf) {
     if let Ok(meta) = std::fs::metadata(&path) {
         let noise: Vec<u8> = (0..meta.len()).map(|_| rand::random::<u8>()).collect();
         let _ = std::fs::write(&path, noise);
         let _ = std::fs::remove_file(&path);
     }
-    let _ = std::fs::remove_dir_all(tor_dir());
 }

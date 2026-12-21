@@ -1,11 +1,13 @@
-//! Tor intégré (Arti). Chaque utilisateur est joignable par un service onion dont
-//! la clé est sa clé d'identité : le code ami suffit donc à trouver l'adresse .onion.
-//! La clé reste en mémoire, Tor ne l'écrit jamais sur le disque.
+//! Tor intégré (Arti). Chaque identité est joignable par son propre service onion, dont
+//! la clé est celle de l'identité : le code ami suffit donc à trouver l'adresse .onion.
+//! Les clés restent en mémoire, Tor ne les écrit jamais sur le disque.
 
+use crate::ids::LocalId;
 use crate::p2p::{local_pair, AsyncLocal, LocalStream};
 use arti_client::config::TorClientConfigBuilder;
-use arti_client::{DataStream, TorClient};
+use arti_client::{DataStream, IsolationToken, StreamPrefs, TorClient};
 use futures::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,10 +45,18 @@ pub enum TorStatus {
 
 type Client = Arc<TorClient<PreferredRuntime>>;
 
+struct Service {
+    service: Arc<RunningOnionService>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
 struct Running {
     rt: tokio::runtime::Runtime,
     client: Client,
-    service: Arc<RunningOnionService>,
+    /// Un service onion par identité.
+    services: HashMap<String, Service>,
+    /// Circuits séparés par identité : les relais ne peuvent pas les rapprocher.
+    isolation: HashMap<String, IsolationToken>,
 }
 
 pub struct Tor {
@@ -79,7 +89,7 @@ async fn bridge(stream: DataStream) -> std::io::Result<LocalStream> {
 
 impl Tor {
     /// Démarre Tor sans attendre : l'état se lit avec `status`.
-    pub fn start(secret: [u8; 32], dir: TorDir, on_conn: crate::p2p::OnConn) -> Result<Tor, String> {
+    pub fn start(dir: TorDir) -> Result<Tor, String> {
         // Arti utilise le fournisseur cryptographique par défaut du programme. Le TLS entre relais
         // Tor n'a pas besoin d'algorithmes post-quantiques : le chiffrement de Voile passe dedans.
         #[allow(deprecated)]
@@ -91,7 +101,7 @@ impl Tor {
                 (p.clone(), Some(p))
             }
         };
-        let res = Self::launch(secret, &base, on_conn);
+        let res = Self::launch(&base);
         if res.is_err() {
             remove_temp(&temp);
         }
@@ -99,11 +109,7 @@ impl Tor {
         Ok(Tor { inner: Mutex::new(Some(running)), error, temp })
     }
 
-    fn launch(
-        secret: [u8; 32],
-        base: &Path,
-        on_conn: crate::p2p::OnConn,
-    ) -> Result<(Running, Arc<Mutex<Option<String>>>), String> {
+    fn launch(base: &Path) -> Result<(Running, Arc<Mutex<Option<String>>>), String> {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         std::fs::create_dir_all(base).map_err(|e| text(&e))?;
         #[cfg(unix)]
@@ -112,7 +118,7 @@ impl Tor {
             std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).map_err(|e| text(&e))?;
         }
         let state = base.join("state");
-        // État du service précédent : ses clés, gardées en mémoire, n'existent plus.
+        // État des services précédents : leurs clés, gardées en mémoire, n'existent plus.
         let _ = std::fs::remove_dir_all(state.join("hss"));
         let mut cfg = TorClientConfigBuilder::from_directories(&state, base.join("cache"));
         cfg.storage().keystore().primary().kind(ExplicitOrAuto::Explicit(ArtiKeystoreKind::Ephemeral));
@@ -125,56 +131,82 @@ impl Tor {
             .build()
             .map_err(|e| text(&e))?;
         let error = Arc::new(Mutex::new(None));
-        let (client, service) = {
+        let client: Client = {
             let _in_rt = rt.enter();
-            let client: Client =
-                TorClient::with_runtime(PreferredRuntime::current().map_err(|e| text(&e))?)
-                    .config(cfg)
-                    .create_unbootstrapped()
-                    .map_err(|e| text(&e))?;
-            let pair = tor_llcrypto::pk::ed25519::Keypair::from_bytes(&secret);
-            let pair = HsIdKeypair::from(tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&pair));
-            let svc = OnionServiceConfigBuilder::default()
-                .nickname("voile".parse().expect("nom de service"))
-                .build()
-                .map_err(|e| text(&e))?;
-            let (service, requests) = client
-                .launch_onion_service_with_hsid(svc, pair)
+            TorClient::with_runtime(PreferredRuntime::current().map_err(|e| text(&e))?)
+                .config(cfg)
+                .create_unbootstrapped()
                 .map_err(|e| text(&e))?
-                .ok_or("service onion désactivé")?;
-            rt.spawn(async move {
-                let mut streams = Box::pin(tor_hsservice::handle_rend_requests(requests));
-                while let Some(req) = streams.next().await {
-                    let on_conn = on_conn.clone();
-                    tokio::spawn(async move {
-                        if !matches!(req.request(), IncomingStreamRequest::Begin(b) if b.port().get() == ONION_PORT) {
-                            let _ = req.reject(End::new_with_reason(EndReason::DONE)).await;
-                            return;
-                        }
-                        let Ok(stream) = req.accept(Connected::new_empty()).await else { return };
-                        if let Ok(s) = bridge(stream).await {
-                            std::thread::spawn(move || on_conn(s, String::new()));
-                        }
-                    });
-                }
-            });
-            let (c, err) = (client.clone(), error.clone());
-            rt.spawn(async move {
-                // Sans réseau au démarrage, on réessaie jusqu'à y arriver.
-                loop {
-                    match c.bootstrap().await {
-                        Ok(()) => {
-                            *err.lock().unwrap() = None;
-                            break;
-                        }
-                        Err(e) => *err.lock().unwrap() = Some(e.to_string()),
-                    }
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                }
-            });
-            (client, service)
         };
-        Ok((Running { rt, client, service }, error))
+        let (c, err) = (client.clone(), error.clone());
+        rt.spawn(async move {
+            // Sans réseau au démarrage, on réessaie jusqu'à y arriver.
+            loop {
+                match c.bootstrap().await {
+                    Ok(()) => {
+                        *err.lock().unwrap() = None;
+                        break;
+                    }
+                    Err(e) => *err.lock().unwrap() = Some(e.to_string()),
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+        Ok((Running { rt, client, services: HashMap::new(), isolation: HashMap::new() }, error))
+    }
+
+    /// Rend une identité joignable : son adresse .onion est sa clé.
+    pub fn publish(&self, id: &LocalId, on_conn: crate::p2p::OnConn) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let r = g.as_mut().ok_or("Tor est arrêté")?;
+        if r.services.contains_key(&id.me) {
+            return Ok(());
+        }
+        let _in_rt = r.rt.enter();
+        let pair = tor_llcrypto::pk::ed25519::Keypair::from_bytes(&id.sk.to_bytes());
+        let pair = HsIdKeypair::from(tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&pair));
+        // Nom interne au hasard : rien sur le disque ne rappelle l'identité.
+        let svc = OnionServiceConfigBuilder::default()
+            .nickname(format!("v{}", crate::crypto::random_id()).parse().expect("nom de service"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (service, requests) = r
+            .client
+            .launch_onion_service_with_hsid(svc, pair)
+            .map_err(|e| e.to_string())?
+            .ok_or("service onion désactivé")?;
+        let accept = r.rt.spawn(async move {
+            let mut streams = Box::pin(tor_hsservice::handle_rend_requests(requests));
+            while let Some(req) = streams.next().await {
+                let on_conn = on_conn.clone();
+                tokio::spawn(async move {
+                    if !matches!(req.request(), IncomingStreamRequest::Begin(b) if b.port().get() == ONION_PORT) {
+                        let _ = req.reject(End::new_with_reason(EndReason::DONE)).await;
+                        return;
+                    }
+                    let Ok(stream) = req.accept(Connected::new_empty()).await else { return };
+                    if let Ok(s) = bridge(stream).await {
+                        std::thread::spawn(move || on_conn(s, String::new()));
+                    }
+                });
+            }
+        });
+        r.services.insert(id.me.clone(), Service { service, accept });
+        Ok(())
+    }
+
+    /// Ne garde que ces adresses : les autres cessent d'exister.
+    pub fn keep_only(&self, wanted: &HashSet<String>) {
+        if let Some(r) = self.inner.lock().unwrap().as_mut() {
+            r.services.retain(|me, s| {
+                let keep = wanted.contains(me);
+                if !keep {
+                    s.accept.abort();
+                }
+                keep
+            });
+            r.isolation.retain(|me, _| wanted.contains(me));
+        }
     }
 
     pub fn status(&self) -> TorStatus {
@@ -187,34 +219,64 @@ impl Tor {
         if !b.ready_for_traffic() {
             return TorStatus::Connecting((b.as_frac() * 100.0) as u8);
         }
-        if r.service.status().state().is_fully_reachable() {
+        if r.services.is_empty() || r.services.values().any(reachable) {
             TorStatus::Ready
         } else {
             TorStatus::Publishing
         }
     }
 
-    /// Joint un contact par sa clé. Bloquant (appelé depuis un fil).
-    pub fn dial_key(&self, key_hex: &str) -> Result<LocalStream, String> {
+    /// Retire une adresse (elle peut être remise en ligne ensuite).
+    pub fn unpublish(&self, me: &str) {
+        if let Some(s) = self.inner.lock().unwrap().as_mut().and_then(|r| r.services.remove(me)) {
+            s.accept.abort();
+        }
+    }
+
+    /// Relié au réseau Tor ?
+    pub fn is_connected(&self) -> bool {
+        self.inner.lock().unwrap().as_ref().is_some_and(|r| r.client.bootstrap_status().ready_for_traffic())
+    }
+
+    pub fn is_published(&self, me: &str) -> bool {
+        self.inner.lock().unwrap().as_ref().is_some_and(|r| r.services.contains_key(me))
+    }
+
+    /// Cette identité est-elle déjà joignable par les autres ?
+    pub fn is_reachable(&self, me: &str) -> bool {
+        self.inner.lock().unwrap().as_ref().is_some_and(|r| r.services.get(me).is_some_and(reachable))
+    }
+
+    /// État détaillé de chaque adresse, pour les tests.
+    #[cfg(test)]
+    pub fn states(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.as_ref().map(|r| r.services.values().map(|s| format!("{:?} {:?}", s.service.status().state(), s.service.status().current_problem().map(|p| format!("{p:?}").chars().take(300).collect::<String>()))).collect()).unwrap_or_default()
+    }
+
+    /// Joint un contact par sa clé, avec les circuits de l'identité `me`. Bloquant (appelé depuis un fil).
+    pub fn dial_key(&self, me: &str, key_hex: &str) -> Result<LocalStream, String> {
         let key: [u8; 32] =
             crate::crypto::unhex(key_hex).and_then(|b| b.try_into().ok()).ok_or("code ami invalide")?;
-        self.dial(onion_host(key), ONION_PORT)
+        self.dial(me, onion_host(key), ONION_PORT)
     }
 
     /// Joint « hôte:port » à travers Tor ; le nom n'est jamais résolu sur cet ordinateur.
-    pub fn dial_addr(&self, addr: &str) -> Result<LocalStream, String> {
+    pub fn dial_addr(&self, me: &str, addr: &str) -> Result<LocalStream, String> {
         let (host, port) = addr.rsplit_once(':').ok_or("port manquant")?;
-        self.dial(host.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| "port invalide")?)
+        self.dial(me, host.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| "port invalide")?)
     }
 
-    fn dial(&self, host: String, port: u16) -> Result<LocalStream, String> {
+    fn dial(&self, me: &str, host: String, port: u16) -> Result<LocalStream, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         {
-            let g = self.inner.lock().unwrap();
-            let r = g.as_ref().ok_or("Tor est arrêté")?;
+            let mut g = self.inner.lock().unwrap();
+            let r = g.as_mut().ok_or("Tor est arrêté")?;
             let client = r.client.clone();
+            let mut prefs = StreamPrefs::new();
+            prefs.set_isolation(*r.isolation.entry(me.to_string()).or_insert_with(IsolationToken::new));
             r.rt.spawn(async move {
-                let res = match tokio::time::timeout(DIAL_TIMEOUT, client.connect((host.as_str(), port))).await {
+                let res = match tokio::time::timeout(DIAL_TIMEOUT, client.connect_with_prefs((host.as_str(), port), &prefs)).await {
                     Err(_) => Err("pas de réponse par Tor (hors ligne ?)".to_string()),
                     Ok(Err(e)) => Err(format!("pas joignable par Tor (hors ligne ?) : {e}")),
                     Ok(Ok(s)) => bridge(s).await.map_err(|e| e.to_string()),
@@ -227,8 +289,8 @@ impl Tor {
     }
 
     pub fn shutdown(&self) {
-        if let Some(Running { rt, client, service }) = self.inner.lock().unwrap().take() {
-            drop(service);
+        if let Some(Running { rt, client, services, .. }) = self.inner.lock().unwrap().take() {
+            drop(services);
             drop(client);
             rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -240,6 +302,10 @@ impl Drop for Tor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn reachable(s: &Service) -> bool {
+    s.service.status().state().is_fully_reachable()
 }
 
 fn remove_temp(p: &Option<PathBuf>) {
@@ -268,7 +334,9 @@ mod tests {
         let expanded = sha2::Sha512::digest(secret);
         let dir = std::env::temp_dir().join(format!("voile-tor-test-{}", crate::crypto::random_id()));
         let accept: crate::p2p::OnConn = std::sync::Arc::new(|_, _| {});
-        let tor = super::Tor::start(secret, super::TorDir::Keep(dir.clone()), accept).unwrap();
+        let tor = super::Tor::start(super::TorDir::Keep(dir.clone())).unwrap();
+        let id = crate::ids::LocalId::new(id);
+        tor.publish(&id, accept).unwrap();
         let t0 = std::time::Instant::now();
         while tor.status() != super::TorStatus::Ready {
             assert!(t0.elapsed().as_secs() < 240, "{:?}", tor.status());

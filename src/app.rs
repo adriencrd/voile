@@ -3,6 +3,7 @@
 use crate::audio::Voice;
 use crate::crypto;
 use crate::guard;
+use crate::ids::{Allow, IdSpec, LocalId};
 use crate::mailbox::{self, Mailbox};
 use crate::pq;
 use crate::media;
@@ -18,7 +19,7 @@ use eframe::egui::{
 };
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -168,6 +169,9 @@ enum Modal {
 /// Passage automatique à « Inactif » (estimé : l'original lit le même compteur d'inactivité).
 const AUTO_IDLE_SECS: f64 = 600.0;
 
+/// Un contact absent depuis plus longtemps ne sert plus de boîte aux lettres.
+const BOX_ABSENT_SECS: i64 = 3 * 24 * 3600;
+
 /// Statuts de Discord : en ligne, inactif, ne pas déranger, invisible.
 const STATUSES: [(&str, &str); 4] = [
     ("online", "En ligne"),
@@ -213,6 +217,10 @@ fn set_status(ctx: &egui::Context, key: &str, st: &str) {
 }
 
 struct PeerState {
+    /// Celle de mes identités que ce pair connaît.
+    me: String,
+    /// Mon profil lui a été envoyé (dans un espace : seulement après preuve qu'il en est membre).
+    greeted: bool,
     addr: String,
     name: String,
     tags: HashSet<String>,
@@ -228,13 +236,35 @@ fn dm_room(a: &str, b: &str) -> String {
     format!("dm:{lo}:{hi}")
 }
 
+/// Espace vide, à compléter.
+fn blank_space() -> Space {
+    Space {
+        id: crypto::random_id(),
+        name: String::new(),
+        owner: String::new(),
+        channels: vec![],
+        members: Default::default(),
+        host: None,
+        me: String::new(),
+        alias: String::new(),
+        old_ids: vec![],
+        banned: Default::default(),
+        mail: Default::default(),
+        boxes: Default::default(),
+    }
+}
+
 fn space_room(space_id: &str) -> String {
     format!("sp:{space_id}")
 }
 
 pub struct Session {
-    ident: SigningKey,
+    /// Identité commune : anciens contacts et connexions par adresse.
+    main: Arc<LocalId>,
+    /// Mon profil à l'écran (clé de `main`).
     me: String,
+    /// Toutes mes identités, par clé secrète.
+    ids: HashMap<String, Arc<LocalId>>,
     p: Profile,
     vault: Option<([u8; 32], [u8; 16])>,
     net: Option<Net>,
@@ -263,10 +293,16 @@ pub struct Session {
     /// Vidéos reçues : (pair, type) → (texture, dernière image).
     videos: HashMap<(String, u8), (egui::TextureHandle, std::time::Instant)>,
     own_videos: HashMap<u8, egui::TextureHandle>,
-    kem_dk: Option<pq::Dk>,
-    kem_b64: String,
-    /// Ma clé de signature post-quantique (ML-DSA-65), dérivée de l'identité.
-    dsa: Arc<pq::Dsa>,
+    /// Courrier gardé pour les autres.
+    mailbox: Option<Arc<Mutex<Mailbox>>>,
+    /// Dépôts en cours dans une boîte : contact + message.
+    depositing: HashSet<String>,
+    /// Boîtes autonomes à qui une adresse a été demandée.
+    box_asked: HashSet<String>,
+    /// Cocher : me montrer sous un pseudonyme au hasard, sans photo.
+    incognito: bool,
+    /// Dernier code créé, affiché en grand.
+    last_code: Option<String>,
     /// Statut passé tout seul à « Inactif » (on revient « En ligne » au retour).
     auto_idled: bool,
     /// Verrouillé tout seul par inactivité.
@@ -290,24 +326,24 @@ impl Session {
         p: Profile,
         vault: Option<([u8; 32], [u8; 16])>,
     ) -> Self {
-        let me = crypto::public_hex(&ident);
+        let main = LocalId::new(ident);
         let listen = p.settings.listen.then_some(p.settings.port);
-        let ident_for_kem = ident.clone();
-        let mb = p.settings.serve_mailbox.then(|| Arc::new(Mutex::new(Mailbox::default())));
+        let stored = vault.as_ref().map(|(k, _)| store::load_mail(k)).unwrap_or_default();
+        let mailbox = p.settings.serve_mailbox.then(|| Arc::new(Mutex::new(stored)));
         let routes = Routes {
             listen,
             proxy: p.settings.proxy.clone(),
             iroh: Some(p.settings.hide_ip),
-            tor: Some(if vault.is_some() { TorDir::Keep(store::tor_dir()) } else { TorDir::Temporary }),
+            tor: (!cfg!(test)).then(|| if vault.is_some() { TorDir::Keep(store::tor_dir()) } else { TorDir::Temporary }),
             tor_only: p.settings.tor,
         };
-        let (net, rx) = Net::open(ident.clone(), ctx.clone(), mb, routes);
-        let p2p_error = net.error.clone();
+        let (net, rx) = Net::open(main.clone(), ctx.clone(), mailbox.clone(), routes, vec![]);
+        let net_error = net.error.clone();
         ctx.send_viewport_cmd(egui::ViewportCommand::ContentProtected(p.settings.screen_protect));
-        let dsa = Arc::new(pq::Dsa::from_identity(&ident));
         let mut s = Self {
-            ident,
-            me,
+            me: main.me.clone(),
+            main,
+            ids: HashMap::new(),
             p,
             vault,
             net: Some(net),
@@ -335,9 +371,11 @@ impl Session {
             camera: None,
             videos: HashMap::new(),
             own_videos: HashMap::new(),
-            kem_dk: Some(pq::identity_dk(&ident_for_kem)),
-            kem_b64: base64::engine::general_purpose::STANDARD.encode(pq::identity_ek(&ident_for_kem)),
-            dsa,
+            mailbox,
+            depositing: HashSet::new(),
+            box_asked: HashSet::new(),
+            incognito: false,
+            last_code: None,
             auto_idled: false,
             idle_locked: false,
             last_input: std::time::Instant::now(),
@@ -349,56 +387,378 @@ impl Session {
             waves: HashMap::new(),
             bio_edit: String::new(),
         };
-        set_face(ctx, &s.me, &s.p.avatar);
-        set_status(ctx, &s.me, &s.p.status);
         for (k, c) in &s.p.cards {
             set_face(ctx, k, &c.avatar);
         }
         if !s.p.spaces.is_empty() {
             s.view = View::Space(0, 0);
         }
-        // Reconnexion aux pairs connus et aux hôtes des espaces.
-        let mut addrs: Vec<String> = s.p.contacts.iter().filter_map(|c| c.addr.clone()).collect();
-        addrs.extend(s.p.spaces.iter().filter_map(|sp| sp.host.clone()));
-        addrs.extend(s.p.settings.relays.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()));
-        addrs.sort();
-        addrs.dedup();
+        s.sync_ids();
+        s.show_me(ctx);
+        // Anciens contacts joints par adresse ip:port.
+        let addrs: Vec<String> =
+            s.p.contacts.iter().filter_map(|c| c.addr.clone()).filter(|a| !crate::net::is_key(a)).collect();
         if let Some(n) = &s.net {
             for a in addrs {
-                n.connect(a, true);
+                n.connect(&s.main, a, true);
             }
         }
-        if let Some(e) = p2p_error {
+        if let Some(e) = net_error {
             s.toast(format!("Connexion indisponible : {e}"), ctx);
         }
         s.reconnect_all();
         s
     }
 
-    /// Rejoint automatiquement contacts, membres des espaces et boîtes aux lettres hors ligne.
-    fn reconnect_all(&mut self) {
+    // --- Identités ---------------------------------------------------------
+
+    /// L'identité dont voici la clé secrète (vide : l'identité commune).
+    fn id_of(&self, secret: &str) -> Arc<LocalId> {
+        self.ids.get(secret).unwrap_or(&self.main).clone()
+    }
+
+    /// Crée une identité neuve et renvoie sa clé secrète.
+    fn new_id(&mut self) -> String {
+        let id = LocalId::random();
+        let secret = id.secret();
+        self.ids.insert(secret.clone(), id);
+        secret
+    }
+
+    fn is_me(&self, key: &str) -> bool {
+        key == self.me || self.ids.values().any(|i| i.me == key)
+    }
+
+    /// L'identité que connaît cette personne.
+    fn me_for(&self, key: &str) -> Arc<LocalId> {
+        if let Some(c) = self.p.contacts.iter().find(|c| c.key == key) {
+            return self.id_of(&c.me);
+        }
+        if let Some(sp) = self.p.spaces.iter().find(|sp| sp.members.contains_key(key) || sp.owner == key) {
+            return self.id_of(&sp.me);
+        }
+        match self.online.get(key) {
+            Some(p) => self.ids.values().find(|i| i.me == p.me).unwrap_or(&self.main).clone(),
+            None => self.main.clone(),
+        }
+    }
+
+    /// Le pseudonyme réservé que je montre avec l'identité `me`, s'il y en a un.
+    fn alias_of(&self, me: &str) -> Option<String> {
+        let c = self.p.contacts.iter().map(|c| (&c.me, &c.alias));
+        let s = self.p.spaces.iter().map(|s| (&s.me, &s.alias));
+        c.chain(s).find(|(k, a)| !a.is_empty() && self.id_of(k).me == me).map(|(_, a)| a.clone())
+    }
+
+    /// Mon nom tel que le voient ceux qui connaissent l'identité `me`.
+    fn my_name(&self, me: &str) -> String {
+        self.alias_of(me).unwrap_or_else(|| self.p.name.clone())
+    }
+
+    fn call_room(&self, key: &str) -> String {
+        dm_room(&self.me_for(key).me, key)
+    }
+
+    /// Affiche ma photo et mon statut pour chacune de mes identités.
+    fn show_me(&self, ctx: &egui::Context) {
+        for me in self.ids.values().map(|i| &i.me).chain([&self.me]) {
+            let face = if self.alias_of(me).is_some() { "" } else { &self.p.avatar };
+            set_face(ctx, me, face);
+            set_status(ctx, me, &self.p.status);
+        }
+    }
+
+    /// Prépare les clés et dit au réseau quelles identités garder en service, et pour qui.
+    /// Une identité que plus rien n'utilise disparaît : son adresse n'existe plus.
+    fn sync_ids(&mut self) {
+        let mut want: BTreeMap<String, (Allow, Option<String>)> = BTreeMap::new();
+        let fetch = |m: &store::MailRoute| (!m.addr.is_empty()).then(|| m.addr.clone());
+        for c in &self.p.contacts {
+            if c.me.is_empty() || self.p.blocked.contains(&c.key) {
+                continue;
+            }
+            let e = want.entry(c.me.clone()).or_insert_with(|| (Allow::Only(BTreeSet::new()), None));
+            if let Allow::Only(k) = &mut e.0 {
+                k.insert(c.key.clone());
+            }
+            e.1 = fetch(&c.mail).or(e.1.take());
+        }
+        for i in &self.p.invites {
+            want.insert(i.me.clone(), (Allow::Invite, None));
+        }
+        for sp in self.p.spaces.iter().filter(|s| !s.me.is_empty()) {
+            let old = want.remove(&sp.me).and_then(|(_, f)| f);
+            want.insert(sp.me.clone(), (Allow::Open, fetch(&sp.mail).or(old)));
+        }
+        let all: HashSet<String> = (self.p.contacts.iter().map(|c| &c.me))
+            .chain(self.p.spaces.iter().map(|s| &s.me))
+            .chain(self.p.invites.iter().map(|i| &i.me))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        self.ids.retain(|k, _| all.contains(k));
+        for secret in &all {
+            if !self.ids.contains_key(secret) {
+                if let Some(id) = LocalId::from_hex(secret) {
+                    self.ids.insert(secret.clone(), id);
+                }
+            }
+        }
         let Some(n) = &self.net else { return };
-        if !n.reaches_codes() {
+        // L'identité commune n'est joignable que si d'anciens contacts ou espaces s'en servent.
+        let shared = self.p.contacts.iter().any(|c| c.me.is_empty()) || self.p.spaces.iter().any(|s| s.me.is_empty());
+        let mut specs = vec![IdSpec { id: self.main.clone(), allow: Allow::Open, publish: shared, fetch: None }];
+        for (secret, (allow, fetch)) in want {
+            if let Some(id) = self.ids.get(&secret) {
+                specs.push(IdSpec { id: id.clone(), allow, publish: true, fetch });
+            }
+        }
+        n.set_ids(specs);
+        n.fetch_mail();
+    }
+
+    /// Crée un code ami à usage unique, avec une identité qui ne servira qu'à cette personne.
+    fn create_invite(&mut self, nick: &str) -> String {
+        let me = self.new_id();
+        let code = self.id_of(&me).code();
+        self.p.invites.push(store::FriendInvite {
+            me,
+            nick: nick.trim().chars().take(32).collect(),
+            alias: if self.incognito { random_pseudonym() } else { String::new() },
+            created: now(),
+        });
+        self.dirty = true;
+        self.sync_ids();
+        code
+    }
+
+    /// Ajoute quelqu'un par son code, avec une identité neuve rien que pour lui.
+    fn add_by_code(&mut self, code: &str, pq_expect: Option<String>, nick: &str) -> Result<(), String> {
+        if self.is_me(code) {
+            return Err("C'est l'un de vos propres codes.".into());
+        }
+        if self.p.contacts.iter().any(|c| c.key == code) {
+            return Err("Cette personne est déjà dans vos contacts.".into());
+        }
+        let known = self.p.spaces.iter().any(|s| s.members.contains_key(code));
+        let me = if known { self.space_secret_of(code) } else { self.new_id() };
+        let mut c = Contact::new(code, "Nouveau contact");
+        c.me = me.clone();
+        c.nick = nick.trim().chars().take(32).collect();
+        c.addr = Some(code.to_string());
+        if self.incognito && !known {
+            c.alias = random_pseudonym();
+        }
+        self.p.contacts.push(c);
+        if let Some(p) = pq_expect.filter(|_| !self.p.dsas.contains_key(code)) {
+            self.p.dsa_ids.insert(code.to_string(), p);
+        }
+        self.dirty = true;
+        self.sync_ids();
+        if let Some(n) = &self.net {
+            n.connect(&self.id_of(&me), code.to_string(), false);
+        }
+        Ok(())
+    }
+
+    /// Clé secrète de mon identité dans l'espace où j'ai croisé cette personne.
+    fn space_secret_of(&self, key: &str) -> String {
+        self.p.spaces.iter().find(|s| s.members.contains_key(key) || s.owner == key).map(|s| s.me.clone()).unwrap_or_default()
+    }
+
+    /// Supprime un contact. S'il avait sa propre identité, elle disparaît avec lui :
+    /// il ne peut plus jamais vous joindre.
+    fn remove_contact(&mut self, key: &str) {
+        self.p.contacts.retain(|c| c.key != key);
+        self.p.blocked.remove(key);
+        if !self.p.spaces.iter().any(|s| s.members.contains_key(key)) {
+            for m in [&mut self.p.kems, &mut self.p.dsas, &mut self.p.dsa_ids] {
+                m.remove(key);
+            }
+            self.p.cards.remove(key);
+            if let Some(n) = &self.net {
+                n.disconnect(key);
+            }
+            self.online.remove(key);
+        }
+        if self.view == View::Home(Some(key.to_string())) {
+            self.view = View::Home(None);
+        }
+        self.dirty = true;
+        self.assign_boxes();
+        self.sync_ids();
+    }
+
+    // --- Courrier des absents ----------------------------------------------
+
+    /// Choisit où relever le courrier de chaque relation, sans jamais donner la même boîte à
+    /// deux contacts : ils ne peuvent pas me reconnaître en comparant leurs boîtes.
+    fn assign_boxes(&mut self) {
+        let relays: Vec<String> = self
+            .p
+            .settings
+            .relays
+            .iter()
+            .map(|r| r.trim().split('-').next().unwrap_or("").to_lowercase())
+            .filter(|r| crate::net::is_key(r))
+            .collect();
+        let serves: HashSet<String> = self
+            .p
+            .contacts
+            .iter()
+            .filter(|c| c.serves && !c.me.is_empty() && !self.p.blocked.contains(&c.key))
+            .filter(|c| !self.p.spaces.iter().any(|s| s.me == c.me))
+            .map(|c| c.key.clone())
+            .collect();
+        // Une boîte tenue par quelqu'un d'absent depuis longtemps est remplacée.
+        let gone: HashSet<String> =
+            self.p.contacts.iter().filter(|c| now() - c.last_seen > BOX_ABSENT_SECS).map(|c| c.key.clone()).collect();
+        let serves: HashSet<String> = serves.difference(&gone).cloned().collect();
+        let mut changed: Vec<String> = vec![];
+        let ok = |m: &store::MailRoute| relays.contains(&m.src) || (relays.is_empty() && serves.contains(&m.src));
+        for c in &mut self.p.contacts {
+            if !c.mail.src.is_empty() && !ok(&c.mail) {
+                c.mail = Default::default();
+                changed.push(c.key.clone());
+            }
+        }
+        for s in &mut self.p.spaces {
+            if !s.mail.src.is_empty() && !relays.contains(&s.mail.src) {
+                s.mail = Default::default();
+                self.dirty = true;
+            }
+        }
+        if let Some(relay) = relays.first() {
+            // Boîte autonome : une adresse réservée par relation.
+            let need: Vec<String> = (self.p.contacts.iter().map(|c| (&c.me, &c.mail)))
+                .chain(self.p.spaces.iter().map(|s| (&s.me, &s.mail)))
+                .filter(|(me, m)| !me.is_empty() && m.addr.is_empty())
+                .map(|(me, _)| self.id_of(me).me.clone())
+                .collect();
+            if let Some(n) = &self.net {
+                for me in need {
+                    if self.box_asked.insert(me.clone()) {
+                        n.new_box_addr(relay.clone(), me);
+                    }
+                }
+            }
+        } else {
+            let mut used: HashSet<String> = self.p.contacts.iter().map(|c| c.mail.src.clone()).collect();
+            for i in 0..self.p.contacts.len() {
+                let c = &self.p.contacts[i];
+                if c.me.is_empty() || !c.mail.src.is_empty() || self.p.spaces.iter().any(|s| s.me == c.me) {
+                    continue;
+                }
+                let mut free: Vec<&String> = serves.iter().filter(|k| **k != c.key && !used.contains(*k)).collect();
+                // Quelqu'un de connecté en priorité.
+                free.sort_by_key(|k| (!self.online.contains_key(*k), (*k).clone()));
+                let Some(k) = free.first().map(|k| k.to_string()) else { continue };
+                used.insert(k.clone());
+                let c = &mut self.p.contacts[i];
+                c.mail = store::MailRoute { addr: k.clone(), src: k };
+                changed.push(c.key.clone());
+            }
+        }
+        if !changed.is_empty() {
+            self.dirty = true;
+            self.sync_ids();
+            for k in changed {
+                self.send_hello(&k);
+            }
+        }
+    }
+
+    fn got_box_addr(&mut self, relay: &str, me: &str, addr: Option<String>) {
+        self.box_asked.remove(me);
+        let Some(addr) = addr else { return };
+        let route = store::MailRoute { addr, src: relay.to_string() };
+        let Some(secret) = self.ids.iter().find(|(_, i)| i.me == me).map(|(k, _)| k.clone()) else { return };
+        for c in self.p.contacts.iter_mut().filter(|c| c.me == secret) {
+            c.mail = route.clone();
+        }
+        for s in self.p.spaces.iter_mut().filter(|s| s.me == secret) {
+            s.mail = route.clone();
+        }
+        self.dirty = true;
+        self.sync_ids();
+        self.hello_all();
+    }
+
+    fn save_mailbox(&self) {
+        if let (Some((k, _)), Some(mb)) = (&self.vault, &self.mailbox) {
+            let mut mb = mb.lock().unwrap();
+            if std::mem::take(&mut mb.dirty) {
+                store::save_mail(&mb, k);
+            }
+        }
+    }
+
+    // --- Espaces : clé secrète ----------------------------------------------
+
+    /// Change la clé secrète de mon espace : l'ancienne invitation ne marche plus.
+    /// `gone` : la personne exclue, qui ne reçoit pas la nouvelle clé.
+    fn renew_space(&mut self, si: usize, gone: Option<&str>) {
+        let Some(sp) = self.p.spaces.get_mut(si) else { return };
+        let old = std::mem::replace(&mut sp.id, crypto::random_id());
+        if let Some(k) = gone {
+            sp.members.remove(k);
+            sp.boxes.remove(k);
+            sp.banned.insert(k.to_string());
+        }
+        sp.old_ids.push(old.clone());
+        if sp.old_ids.len() > 20 {
+            sp.old_ids.remove(0);
+        }
+        let (new, my) = (sp.id.clone(), sp.me.clone());
+        let me = self.id_of(&my).me.clone();
+        let members: Vec<String> = self.p.spaces[si].members.keys().filter(|k| **k != me).cloned().collect();
+        if self.voice.as_ref().is_some_and(|v| v.room == space_room(&old)) {
+            self.leave_voice();
+        }
+        self.dirty = true;
+        let wire = Wire::SpaceKey { old, new, gone: gone.iter().map(|g| g.to_string()).collect() };
+        for k in members {
+            let sent = self.net.as_ref().is_some_and(|n| n.send(&k, wire.clone()));
+            if !sent {
+                self.deposit(&k, &wire, None);
+            }
+        }
+        if let (Some(k), Some(n)) = (gone, &self.net) {
+            if !self.p.contacts.iter().any(|c| c.key == k) {
+                n.disconnect(k);
+                self.online.remove(k);
+            }
+        }
+        self.hello_all();
+    }
+
+    /// Rejoint automatiquement contacts et membres des espaces hors ligne, relève le courrier.
+    fn reconnect_all(&mut self) {
+        self.assign_boxes();
+        self.deposit_pending();
+        let Some(n) = &self.net else { return };
+        if !n.reaches_codes() && !cfg!(test) {
             return;
         }
-        let mut keys: Vec<String> = self.p.contacts.iter().map(|c| c.key.clone()).collect();
+        n.fetch_mail();
+        let mut keys: BTreeMap<String, String> = BTreeMap::new();
         for sp in &self.p.spaces {
-            keys.extend(sp.members.keys().cloned());
-            keys.push(sp.owner.clone());
-            keys.extend(sp.host.iter().filter(|h| crate::net::is_key(h)).cloned());
+            let all = sp.members.keys().chain([&sp.owner]).chain(sp.host.iter().filter(|h| crate::net::is_key(h)));
+            for k in all.filter(|k| !sp.banned.contains(*k)) {
+                keys.insert(k.clone(), sp.me.clone());
+            }
         }
-        keys.extend(self.p.settings.relays.iter().map(|r| r.trim().to_lowercase()).filter(|r| crate::net::is_key(r)));
-        keys.sort();
-        keys.dedup();
-        for k in keys.into_iter().filter(|k| *k != self.me && !self.online.contains_key(k) && !self.p.blocked.contains(k)).take(64) {
-            n.connect(k, true);
+        keys.extend(self.p.contacts.iter().filter(|c| crate::net::is_key(&c.key)).map(|c| (c.key.clone(), c.me.clone())));
+        let todo = keys.into_iter().filter(|(k, _)| !self.is_me(k) && !self.online.contains_key(k) && !self.p.blocked.contains(k));
+        for (k, me) in todo.take(64) {
+            n.connect(&self.id_of(&me), k, true);
         }
     }
 
     /// Données d'exemple, sans réseau ni disque (utilisé pour la capture d'écran).
     fn demo() -> Self {
-        let ident = crypto::new_identity();
-        let me = crypto::public_hex(&ident);
+        let main = LocalId::random();
+        let me = main.me.clone();
         let others: Vec<(String, &str)> = ["Renard-3A", "Hibou-C1", "Loutre-9F", "Héron-52", "Martre-0D"]
             .iter()
             .map(|n| (crypto::random_id() + &crypto::random_id(), *n))
@@ -460,27 +820,25 @@ impl Session {
             owner: others[0].0.clone(),
             channels: vec![general, projets, Channel::new("hors-sujet"), Channel::new("ressources")],
             members,
-            host: None,
+            ..blank_space()
         };
         let space2 = Space {
             id: crypto::random_id(),
             name: "Club lecture".into(),
             owner: me.clone(),
             channels: vec![Channel::new("général")],
-            members: Default::default(),
-            host: None,
+            ..blank_space()
         };
+        let mut ids = HashMap::new();
         let contacts = others
             .iter()
             .take(3)
             .enumerate()
-            .map(|(i, (k, n))| Contact {
-                key: k.clone(),
-                name: n.to_string(),
-                addr: None,
-                verified: i < 2,
-                dm: vec![],
-                unread: i == 1,
+            .map(|(i, (k, n))| {
+                let id = LocalId::random();
+                let me = id.secret();
+                ids.insert(me.clone(), id);
+                Contact { verified: i < 2, unread: i == 1, me, ..Contact::new(k, n) }
             })
             .collect();
         let p = Profile {
@@ -498,6 +856,8 @@ impl Session {
             dsas: Default::default(),
             dsa_ids: Default::default(),
             blocked: Default::default(),
+            invites: vec![],
+            seen: vec![],
         };
         let mut voice_rooms: VoiceRooms = HashMap::new();
         let mut in_voice = HashMap::new();
@@ -508,16 +868,20 @@ impl Session {
         for (k, n) in others.iter().take(3) {
             online.insert(
                 k.clone(),
-                PeerState { addr: String::new(), name: n.to_string(), tags: HashSet::new(), mailbox: true, status: "online".into() },
+                PeerState { me: me.clone(), greeted: true, addr: String::new(), name: n.to_string(), tags: HashSet::new(), mailbox: true, status: "online".into() },
             );
         }
-        let dsa = Arc::new(pq::Dsa::from_identity(&ident));
         Self {
-            dsa,
+            mailbox: None,
+            depositing: HashSet::new(),
+            box_asked: HashSet::new(),
+            incognito: false,
+            last_code: None,
+            ids,
             auto_idled: false,
             idle_locked: false,
             last_input: std::time::Instant::now(),
-            ident,
+            main,
             me,
             p,
             vault: None,
@@ -546,8 +910,6 @@ impl Session {
             camera: None,
             videos: HashMap::new(),
             own_videos: HashMap::new(),
-            kem_dk: None,
-            kem_b64: String::new(),
             last_reconnect: 0.0,
             attach: None,
             recorder: None,
@@ -556,16 +918,6 @@ impl Session {
             waves: HashMap::new(),
             bio_edit: String::new(),
         }
-    }
-
-    /// Adresse mise dans les invitations : le code ami, que Tor sait toujours joindre.
-    /// Jamais l'adresse IP. Hors mode anonyme, une adresse réglée à la main peut la remplacer.
-    fn my_addr(&self) -> Option<String> {
-        let manual = self.p.settings.public_addr.trim();
-        if !self.p.settings.tor && !manual.is_empty() {
-            return Some(manual.to_string());
-        }
-        Some(self.me.clone())
     }
 
     fn tor_status(&self) -> TorStatus {
@@ -607,32 +959,42 @@ impl Session {
     fn save(&mut self) {
         if let Some((k, salt)) = &self.vault {
             let mut p = self.p.clone();
-            p.secret = crypto::hex(&self.ident.to_bytes());
+            p.secret = self.main.secret();
             let _ = store::save(&p, k, salt);
         }
         self.dirty = false;
     }
 
+    /// Dit bonjour sous l'identité que ce pair connaît, et rien qu'elle : seuls les espaces
+    /// partagés sous cette identité sont prouvés, jamais les autres.
     fn send_hello(&self, key: &str) {
-        let tags = self.p.spaces.iter().map(|s| crypto::membership_tag(&s.id, key)).collect();
-        if let Some(n) = &self.net {
-            n.send(
-                key,
-                Wire::Hello {
-                    name: self.p.name.clone(),
-                    tags,
-                    mailbox: n.serves_mailbox(),
-                    kem: self.kem_b64.clone(),
-                    avatar: self.p.avatar.clone(),
-                    bio: self.p.bio.clone(),
-                    status: self.p.status.clone(),
-                    banner: self.p.banner,
-                },
-            );
-            if let Some(v) = &self.voice {
-                if self.room_concerns(&v.room, key) {
-                    n.send(key, self.voice_state_wire(true));
-                }
+        let (Some(n), Some(peer)) = (&self.net, self.online.get(key)) else { return };
+        let id = self.ids.values().find(|i| i.me == peer.me).unwrap_or(&self.main);
+        let tags = self.p.spaces.iter().filter(|s| self.id_of(&s.me).me == peer.me).map(|s| crypto::membership_tag(&s.id, key)).collect();
+        // Dans un espace, un inconnu doit d'abord prouver qu'il en connaît la clé.
+        let plain = self.alias_of(&peer.me).is_some() || !peer.greeted;
+        let c = self.p.contacts.iter().find(|c| c.key == key);
+        let route = c.map(|c| c.mail.addr.clone()).filter(|a| !a.is_empty()).or_else(|| {
+            self.p.spaces.iter().find(|s| self.id_of(&s.me).me == peer.me).map(|s| s.mail.addr.clone())
+        });
+        let blank = |s: &str| if plain { String::new() } else { s.to_string() };
+        n.send(
+            key,
+            Wire::Hello {
+                name: if peer.greeted { self.my_name(&peer.me) } else { String::new() },
+                tags,
+                mailbox: n.serves_mailbox(),
+                kem: id.kem_b64.clone(),
+                avatar: blank(&self.p.avatar),
+                bio: blank(&self.p.bio),
+                status: self.p.status.clone(),
+                banner: if plain { 0 } else { self.p.banner },
+                boxes: route.into_iter().filter(|a| !a.is_empty()).collect(),
+            },
+        );
+        if let Some(v) = &self.voice {
+            if self.room_concerns(&v.room, key) {
+                n.send(key, self.voice_state_wire(true));
             }
         }
     }
@@ -644,27 +1006,29 @@ impl Session {
     }
 
     fn peer_in_space(&self, peer: &str, space_id: &str) -> bool {
-        self.online
-            .get(peer)
-            .map(|p| p.tags.contains(&crypto::membership_tag(space_id, &self.me)))
-            .unwrap_or(false)
+        let Some(sp) = self.p.spaces.iter().find(|s| s.id == space_id) else { return false };
+        let me = &self.id_of(&sp.me).me;
+        !sp.banned.contains(peer)
+            && self.online.get(peer).is_some_and(|p| p.me == *me && p.tags.contains(&crypto::membership_tag(space_id, me)))
     }
 
     fn contact_mut(&mut self, key: &str) -> &mut Contact {
         if let Some(i) = self.p.contacts.iter().position(|c| c.key == key) {
             return &mut self.p.contacts[i];
         }
-        let name = self.online.get(key).map(|p| p.name.clone()).unwrap_or_else(|| "Inconnu".into());
-        self.p.contacts.push(Contact {
-            key: key.to_string(),
-            name,
-            addr: None,
-            verified: false,
-            dm: vec![],
-            unread: false,
-        });
+        // Croisé dans un espace : on se parle sous l'identité de cet espace.
+        let name = self.online.get(key).map(|p| p.name.clone()).filter(|n| !n.is_empty());
+        let name = name.or_else(|| self.member_name(key)).unwrap_or_else(|| "Inconnu".into());
+        let mut c = Contact::new(key, &name);
+        c.me = self.space_secret_of(key);
+        self.p.contacts.push(c);
         self.dirty = true;
+        self.sync_ids();
         self.p.contacts.last_mut().unwrap()
+    }
+
+    fn member_name(&self, key: &str) -> Option<String> {
+        self.p.spaces.iter().find_map(|s| s.members.get(key)).cloned()
     }
 
     fn expiry(&self) -> Option<i64> {
@@ -680,8 +1044,8 @@ impl Session {
         }
         for e in evs {
             match e {
-                NetEvent::Connected { key, addr, pq: vk } => {
-                    if self.p.blocked.contains(&key) {
+                NetEvent::Connected { me, key, addr, pq: vk } => {
+                    if !self.admit(&me, &key) {
                         if let Some(n) = &self.net {
                             n.disconnect(&key);
                         }
@@ -716,9 +1080,14 @@ impl Session {
                         .find(|c| c.key == key)
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "…".into());
-                    self.online.insert(key.clone(), PeerState { addr, name, tags: HashSet::new(), mailbox: false, status: "online".into() });
+                    let mut known = false;
+                    if let Some(c) = self.p.contacts.iter_mut().find(|c| c.key == key) {
+                        c.last_seen = now();
+                        known = true;
+                    }
+                    self.online.insert(key.clone(), PeerState { me, greeted: known, addr, name, tags: HashSet::new(), mailbox: false, status: "online".into() });
                     self.send_hello(&key);
-                    // Envoi des messages privés en attente.
+                    // Messages privés pas encore confirmés : envoyés (à nouveau).
                     let pending: Vec<Message> = self
                         .p
                         .contacts
@@ -731,9 +1100,6 @@ impl Session {
                             n.send(&key, Wire::Dm { id: m.id.clone(), text: m.text, ts: m.ts, expires: m.expires, att: m.att });
                         }
                     }
-                    for m in self.contact_mut(&key).dm.iter_mut() {
-                        m.pending = false;
-                    }
                 }
                 NetEvent::Disconnected { key } => {
                     self.online.remove(&key);
@@ -744,6 +1110,74 @@ impl Session {
                 }
                 NetEvent::Info(msg) => self.toast(msg, ctx),
                 NetEvent::Wire { key, wire } => self.handle_wire(&key, wire, false),
+                NetEvent::Mail { me, blobs } => self.open_mail(&me, &blobs),
+                NetEvent::Deposited { token, ok } => {
+                    self.depositing.remove(&token);
+                    if let (true, Some((key, id))) = (ok, token.split_once(' ')) {
+                        self.mark_mailed(key, id);
+                    }
+                }
+                NetEvent::BoxAddr { relay, me, addr } => self.got_box_addr(&relay, &me, addr),
+            }
+        }
+    }
+
+    /// Cette personne a-t-elle le droit de me parler sous l'identité `me` ?
+    /// Le premier à utiliser un code ami devient le contact.
+    fn admit(&mut self, me: &str, key: &str) -> bool {
+        if self.p.blocked.contains(key) || self.is_me(key) {
+            return false;
+        }
+        if let Some(c) = self.p.contacts.iter().find(|c| c.key == key) {
+            return self.id_of(&c.me).me == me;
+        }
+        if let Some(i) = self.p.invites.iter().position(|i| self.id_of(&i.me).me == me) {
+            let inv = self.p.invites.remove(i);
+            if self.last_code == Some(self.id_of(&inv.me).code()) {
+                self.last_code = None;
+            }
+            self.p.contacts.push(Contact { me: inv.me, alias: inv.alias, nick: inv.nick, ..Contact::new(key, "Nouveau contact") });
+            self.dirty = true;
+            self.sync_ids();
+            return true;
+        }
+        if let Some(sp) = self.p.spaces.iter().find(|s| !s.me.is_empty() && self.id_of(&s.me).me == me) {
+            return !sp.banned.contains(key);
+        }
+        if me == self.me {
+            // Ancien fonctionnement : identité commune, ou connexion par adresse.
+            self.contact_mut(key);
+            return true;
+        }
+        false
+    }
+
+    /// Ouvre des enveloppes scellées pour l'identité `me`.
+    fn open_mail(&mut self, me: &str, blobs: &[String]) {
+        let id = self.ids.values().find(|i| i.me == me).unwrap_or(&self.main).clone();
+        for b in blobs.iter().take(mailbox::CHUNK) {
+            let opened = mailbox::open(&id.sk, &id.kem, b, &|k: &str| self.pinned_vk(k));
+            let Some((sender, _ts, json)) = opened else { continue };
+            // L'expéditeur doit être quelqu'un que cette identité connaît.
+            if self.me_for(&sender).me != id.me {
+                continue;
+            }
+            if let Ok(w @ (Wire::Dm { .. } | Wire::Post(_) | Wire::SpaceKey { .. })) = serde_json::from_str::<Wire>(&json) {
+                self.handle_wire(&sender, w, true);
+            }
+        }
+    }
+
+    /// Contact, ou membre prouvé d'un de mes espaces : les autres ne peuvent ni m'écrire ni m'appeler.
+    fn knows(&self, key: &str) -> bool {
+        self.p.contacts.iter().any(|c| c.key == key) || self.p.spaces.iter().any(|s| self.peer_in_space(key, &s.id))
+    }
+
+    fn mark_mailed(&mut self, key: &str, id: &str) {
+        if let Some(c) = self.p.contacts.iter_mut().find(|c| c.key == key) {
+            if let Some(m) = c.dm.iter_mut().find(|m| m.id == id) {
+                m.via_mail = true;
+                self.dirty = true;
             }
         }
     }
@@ -759,7 +1193,7 @@ impl Session {
             }
         }
         match wire {
-            Wire::Hello { name, tags, mailbox, kem, avatar, bio, status, banner } => {
+            Wire::Hello { name, tags, mailbox, kem, avatar, bio, status, banner, boxes } => {
                 let avatar = if avatar.len() <= 200_000 && media::decode_image(&avatar).is_some() { avatar } else { String::new() };
                 let bio: String = bio.chars().filter(|c| *c == '\n' || !c.is_control()).take(media::BIO_MAX).collect();
                 let status = if STATUSES.iter().any(|(k, _)| *k == status) { status } else { "online".to_string() };
@@ -767,11 +1201,14 @@ impl Session {
                     set_face(ctx, from, &avatar);
                     set_status(ctx, from, &status);
                 }
-                self.p.cards.insert(from.to_string(), store::Card { avatar, bio, banner: banner & 0xFF_FFFF });
+                let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+                // Bonjour sans nom : cette personne attend la preuve que je suis membre de l'espace.
+                if !name.is_empty() {
+                    self.p.cards.insert(from.to_string(), store::Card { avatar, bio, banner: banner & 0xFF_FFFF });
+                }
                 if let Some(p) = self.online.get_mut(from) {
                     p.status = status;
                 }
-                let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
                 let kem_ok = base64::engine::general_purpose::STANDARD
                     .decode(&kem)
                     .map(|b| b.len() == pq::EK_LEN)
@@ -781,10 +1218,15 @@ impl Session {
                     self.dirty = true;
                 }
                 if let Some(p) = self.online.get_mut(from) {
-                    p.name = name.clone();
-                    p.tags = tags.into_iter().collect();
+                    if !name.is_empty() {
+                        p.name = name.clone();
+                    }
+                    p.tags = tags.into_iter().take(256).collect();
                     p.mailbox = mailbox;
                 }
+                let boxes: Vec<String> = boxes.into_iter().filter(|b| crate::net::is_key(b)).take(3).collect();
+                self.greet_member(from);
+                self.hand_space_key(from);
                 if let Some(v) = &self.voice {
                     if self.room_concerns(&v.room, from) {
                         if let Some(n) = &self.net {
@@ -800,19 +1242,51 @@ impl Session {
                     self.deposit_pending();
                 }
                 if let Some(c) = self.p.contacts.iter_mut().find(|c| c.key == from) {
-                    c.name = name.clone();
+                    if !name.is_empty() {
+                        c.name = name.clone();
+                    }
+                    c.serves = mailbox;
+                    c.boxes = boxes.clone();
+                    self.dirty = true;
                     if c.addr.is_none() {
                         c.addr = self.online.get(from).map(|p| p.addr.clone()).filter(|a| !a.is_empty());
                     }
                 }
-                let me = self.me.clone();
                 for i in 0..self.p.spaces.len() {
-                    let id = self.p.spaces[i].id.clone();
+                    let (id, me) = (self.p.spaces[i].id.clone(), self.id_of(&self.p.spaces[i].me).me.clone());
                     if self.peer_in_space(from, &id) {
-                        self.p.spaces[i].members.insert(from.to_string(), name.clone());
-                        self.p.spaces[i].members.insert(me.clone(), self.p.name.clone());
+                        let mine = self.my_name(&me);
+                        let sp = &mut self.p.spaces[i];
+                        if !name.is_empty() {
+                            sp.members.insert(from.to_string(), name.clone());
+                        }
+                        sp.boxes.insert(from.to_string(), boxes.clone());
+                        sp.members.insert(me, mine);
                     }
                 }
+            }
+            Wire::Got { id } => {
+                if let Some(m) = self.p.contacts.iter_mut().find(|c| c.key == from).and_then(|c| c.dm.iter_mut().find(|m| m.id == id)) {
+                    m.pending = false;
+                    m.via_mail = false;
+                    self.dirty = true;
+                }
+            }
+            Wire::SpaceKey { old, new, gone } => {
+                let ok = new.len() == 32 && new.chars().all(|c| c.is_ascii_hexdigit()) && !self.p.spaces.iter().any(|s| s.id == new);
+                let Some(i) = self.p.spaces.iter().position(|s| s.id == old && s.owner == from).filter(|_| ok) else { return };
+                if self.voice.as_ref().is_some_and(|v| v.room == space_room(&old)) {
+                    self.leave_voice();
+                }
+                let sp = &mut self.p.spaces[i];
+                sp.id = new;
+                for k in gone {
+                    sp.members.remove(&k);
+                    sp.boxes.remove(&k);
+                    sp.banned.insert(k);
+                }
+                self.dirty = true;
+                self.hello_all();
             }
             Wire::Post(post) => {
                 let member_ok = if via_mail {
@@ -880,14 +1354,28 @@ impl Session {
                 }
             }
             Wire::Dm { id, text, ts, expires, att } => {
+                if !self.knows(from) {
+                    return;
+                }
                 if att.as_ref().map(|a| !media::valid(a)).unwrap_or(false) {
                     return;
                 }
                 let dup = self.p.contacts.iter().any(|c| c.key == from && c.dm.iter().any(|m| m.id == id));
-                if self.seen.contains(&id) || dup || text.len() > 8000 {
+                if text.len() > 8000 {
+                    return;
+                }
+                // Accusé de réception, même pour un doublon : l'expéditeur cesse de renvoyer.
+                if let (false, Some(n)) = (via_mail, &self.net) {
+                    n.send(from, Wire::Got { id: id.clone() });
+                }
+                if dup || self.seen.contains(&id) || self.p.seen.contains(&id) {
                     return;
                 }
                 self.seen.insert(id.clone());
+                self.p.seen.push(id.clone());
+                if self.p.seen.len() > 1000 {
+                    self.p.seen.drain(..200);
+                }
                 let viewing = self.view.clone();
                 let name = self.online.get(from).map(|p| p.name.clone()).unwrap_or_default();
                 let c = self.contact_mut(from);
@@ -910,22 +1398,8 @@ impl Session {
                     self.dirty = true;
                 }
             }
-            Wire::Mail { blobs } => {
-                if via_mail {
-                    return;
-                }
-                for b in blobs.iter().take(mailbox::CHUNK) {
-                    let Some(dk) = &self.kem_dk else { continue };
-                    let pinned = |k: &str| self.pinned_vk(k);
-                    let Some((sender, _ts, json)) = mailbox::open(&self.ident, dk, b, &pinned) else { continue };
-                    match serde_json::from_str::<Wire>(&json) {
-                        Ok(w @ (Wire::Dm { .. } | Wire::Post(_))) => self.handle_wire(&sender, w, true),
-                        _ => {}
-                    }
-                }
-            }
             Wire::Voice { room, joined, muted, deaf } => {
-                if via_mail || !self.room_concerns(&room, from) {
+                if via_mail || !self.knows(from) || !self.room_concerns(&room, from) {
                     return;
                 }
                 let was_in = self.voice_rooms.get(&room).map(|r| r.contains_key(from)).unwrap_or(false);
@@ -964,49 +1438,84 @@ impl Session {
                     }
                 }
             }
-            Wire::Deposit { .. } | Wire::Fetch | Wire::Audio { .. } => {}
-            Wire::Ping => {}
+            // Traités par le réseau, ou réservés aux boîtes aux lettres.
+            _ => {}
         }
     }
 
-    /// Pairs connectés qui gardent du courrier, sauf `except`.
-    fn mailboxes(&self, except: &str) -> Vec<String> {
-        self.online.iter().filter(|(k, p)| p.mailbox && k.as_str() != except).map(|(k, _)| k.clone()).collect()
+    /// Un inconnu croisé dans un espace a prouvé qu'il en connaît la clé : il a droit à mon profil.
+    fn greet_member(&mut self, from: &str) {
+        let member = self.p.spaces.iter().any(|s| self.peer_in_space(from, &s.id));
+        if let Some(p) = self.online.get_mut(from) {
+            if member && !p.greeted {
+                p.greeted = true;
+                self.send_hello(from);
+            }
+        }
     }
 
-    /// Scelle `wire` pour `to` et le dépose dans toutes les boîtes joignables.
-    fn deposit(&self, to: &str, wire: &Wire) -> usize {
-        let Some(n) = &self.net else { return 0 };
-        let boxes = self.mailboxes(to);
-        if boxes.is_empty() {
-            return 0;
+    /// Un membre revient avec une ancienne clé de mon espace : il reçoit la nouvelle, sauf s'il est exclu.
+    fn hand_space_key(&self, from: &str) {
+        let (Some(n), Some(p)) = (&self.net, self.online.get(from)) else { return };
+        for sp in &self.p.spaces {
+            let me = &self.id_of(&sp.me).me;
+            if sp.owner != *me || p.me != *me || sp.banned.contains(from) || !sp.members.contains_key(from) {
+                continue;
+            }
+            if let Some(old) = sp.old_ids.iter().find(|o| p.tags.contains(&crypto::membership_tag(o, me))) {
+                n.send(from, Wire::SpaceKey { old: old.clone(), new: sp.id.clone(), gone: sp.banned.iter().cloned().collect() });
+            }
         }
+    }
+
+    /// Pairs connectés sous la même identité qui gardent du courrier (membres d'un espace), sauf `except`.
+    fn mailboxes(&self, me: &str, except: &str) -> Vec<String> {
+        self.online.iter().filter(|(k, p)| p.mailbox && p.me == me && k.as_str() != except).map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Scelle `wire` pour `to` et le confie à une boîte aux lettres.
+    /// Renvoie vrai si c'est déjà fait ; sinon `id` sera marqué quand la boîte aura répondu.
+    fn deposit(&mut self, to: &str, wire: &Wire, id: Option<&str>) -> bool {
+        let Some(n) = &self.net else { return false };
         // Sans la clé post-quantique du destinataire, on n'envoie rien par boîte aux lettres.
         let Some(kem) = self.p.kems.get(to).and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok()) else {
-            return 0;
+            return false;
         };
-        let Ok(json) = serde_json::to_string(wire) else { return 0 };
-        let Some(blob) = mailbox::seal(&self.ident, &self.dsa, to, &kem, &json) else { return 0 };
-        boxes.iter().filter(|b| n.send(b, Wire::Deposit { to: to.to_string(), blob: blob.clone() })).count()
+        let me = self.me_for(to);
+        let near = self.mailboxes(&me.me, to);
+        let c = self.p.contacts.iter().find(|c| c.key == to).map(|c| c.boxes.clone()).filter(|b| !b.is_empty());
+        let far = c.or_else(|| self.p.spaces.iter().find_map(|s| s.boxes.get(to).cloned())).unwrap_or_default();
+        if near.is_empty() && far.is_empty() {
+            return false;
+        }
+        let token = format!("{to} {}", id.map(str::to_string).unwrap_or_else(crypto::random_id));
+        if self.depositing.contains(&token) {
+            return false;
+        }
+        let Ok(json) = serde_json::to_string(wire) else { return false };
+        let Some(blob) = mailbox::seal(&me.sk, &me.dsa, to, &kem, &json) else { return false };
+        let done = near.iter().filter(|b| n.send(b, Wire::Deposit { to: to.to_string(), blob: blob.clone() })).count() > 0;
+        if !done {
+            n.deposit(far, to.to_string(), blob, token.clone());
+            self.depositing.insert(token);
+        }
+        done
     }
 
     /// Dépose les messages privés encore en attente (pas encore confiés à une boîte).
     fn deposit_pending(&mut self) {
         let mut jobs = vec![];
         for c in &self.p.contacts {
-            if self.online.contains_key(&c.key) {
+            if self.online.contains_key(&c.key) || self.p.blocked.contains(&c.key) {
                 continue;
             }
-            for m in c.dm.iter().filter(|m| m.pending && !m.via_mail && m.author == self.me) {
+            for m in c.dm.iter().filter(|m| m.pending && !m.via_mail).take(20) {
                 jobs.push((c.key.clone(), m.id.clone(), Wire::Dm { id: m.id.clone(), text: m.text.clone(), ts: m.ts, expires: m.expires, att: m.att.clone() }));
             }
         }
         for (key, id, w) in jobs {
-            if self.deposit(&key, &w) > 0 {
-                if let Some(m) = self.contact_mut(&key).dm.iter_mut().find(|m| m.id == id) {
-                    m.via_mail = true;
-                }
-                self.dirty = true;
+            if self.deposit(&key, &w, Some(&id)) {
+                self.mark_mailed(&key, &id);
             }
         }
     }
@@ -1016,7 +1525,7 @@ impl Session {
     /// Le pair `peer` a-t-il le droit d'être dans ce salon ?
     fn room_concerns(&self, room: &str, peer: &str) -> bool {
         if let Some(rest) = room.strip_prefix("dm:") {
-            return rest.split(':').any(|k| k == peer) && rest.split(':').any(|k| k == self.me);
+            return room == self.call_room(peer) && rest.split(':').any(|k| k == peer);
         }
         if let Some(id) = room.strip_prefix("sp:") {
             return self.p.spaces.iter().any(|s| s.id == id) && (self.peer_in_space(peer, id) || self.demo);
@@ -1146,11 +1655,22 @@ impl Session {
         v.sh.ptt_mode.store(self.p.settings.ptt, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Mon identité dans un salon vocal ou un appel.
+    fn my_id_in(&self, room: &str) -> String {
+        if let Some(id) = room.strip_prefix("sp:") {
+            if let Some(s) = self.p.spaces.iter().find(|s| s.id == id) {
+                return self.id_of(&s.me).me.clone();
+            }
+        }
+        room.trim_start_matches("dm:").split(':').find(|k| self.is_me(k)).unwrap_or(&self.me).to_string()
+    }
+
     /// Participants d'un salon : (clé, nom, micro coupé, sourdine, parle).
     fn room_members(&self, room: &str) -> Vec<(String, String, bool, bool, bool)> {
         let mut out = vec![];
         if let Some(v) = self.voice.as_ref().filter(|v| v.room == room) {
-            out.push((self.me.clone(), self.p.name.clone(), self.self_mute || self.self_deaf, self.self_deaf, v.speaking()));
+            let me = self.my_id_in(room);
+            out.push((me.clone(), self.my_name(&me), self.self_mute || self.self_deaf, self.self_deaf, v.speaking()));
         }
         if let Some(r) = self.voice_rooms.get(room) {
             let mut others: Vec<_> = r
@@ -1168,7 +1688,7 @@ impl Session {
 
     fn room_label(&self, room: &str) -> String {
         if let Some(rest) = room.strip_prefix("dm:") {
-            let other = rest.split(':').find(|k| *k != self.me).unwrap_or("");
+            let other = rest.split(':').find(|k| !self.is_me(k)).unwrap_or("");
             return format!("Appel avec {}", self.display_name(other));
         }
         if let Some(id) = room.strip_prefix("sp:") {
@@ -1204,12 +1724,13 @@ impl Session {
             View::Space(si, ci) => {
                 let Some(sp) = self.p.spaces.get(si) else { return };
                 let Some(ch) = sp.channels.get(ci) else { return };
+                let me = self.id_of(&sp.me);
                 let mut post = Post {
                     id: crypto::random_id(),
                     space: sp.id.clone(),
                     channel: ch.name.clone(),
-                    author: self.me.clone(),
-                    author_name: self.p.name.clone(),
+                    author: me.me.clone(),
+                    author_name: self.my_name(&me.me),
                     text,
                     ts: now(),
                     expires,
@@ -1217,8 +1738,8 @@ impl Session {
                     att: att.clone(),
                     pqsig: String::new(),
                 };
-                post.sig = crypto::sign(&self.ident, &post.signing_bytes());
-                post.pqsig = base64::engine::general_purpose::STANDARD.encode(self.dsa.sign(b"voile-post", &post.signing_bytes()));
+                post.sig = crypto::sign(&me.sk, &post.signing_bytes());
+                post.pqsig = base64::engine::general_purpose::STANDARD.encode(me.dsa.sign(b"voile-post", &post.signing_bytes()));
                 self.seen.insert(post.id.clone());
                 let targets: Vec<String> =
                     self.online.keys().filter(|k| self.peer_in_space(k, &post.space)).cloned().collect();
@@ -1231,18 +1752,17 @@ impl Session {
                 let absent: Vec<String> = sp
                     .members
                     .keys()
-                    .filter(|k| **k != self.me && !self.online.contains_key(*k))
+                    .filter(|k| **k != me.me && !self.online.contains_key(*k))
                     .cloned()
                     .collect();
                 let wire = Wire::Post(post.clone());
-                let mut mailed = 0;
+                let mut mailed = false;
                 for k in absent {
-                    mailed += self.deposit(&k, &wire).min(1);
+                    mailed |= self.deposit(&k, &wire, None);
                 }
-                let me = self.me.clone();
-                let name = self.p.name.clone();
+                let name = self.my_name(&me.me);
                 let sp = &mut self.p.spaces[si];
-                sp.members.insert(me, name);
+                sp.members.insert(me.me.clone(), name);
                 sp.channels[ci].messages.push(Message {
                     id: post.id,
                     author: post.author,
@@ -1251,33 +1771,33 @@ impl Session {
                     ts: post.ts,
                     expires,
                     pending: false,
-                    via_mail: mailed > 0,
+                    via_mail: mailed,
                     att: post.att,
                 });
             }
             View::Home(Some(key)) => {
                 let id = crypto::random_id();
                 let ts = now();
-                let sent = self
-                    .net
-                    .as_ref()
-                    .map(|n| n.send(&key, Wire::Dm { id: id.clone(), text: text.clone(), ts, expires, att: att.clone() }))
-                    .unwrap_or(false);
+                let wire = Wire::Dm { id: id.clone(), text: text.clone(), ts, expires, att: att.clone() };
+                let me = self.me_for(&key).me.clone();
+                let author_name = self.my_name(&me);
                 self.seen.insert(id.clone());
-                let mailed = !sent
-                    && self.deposit(&key, &Wire::Dm { id: id.clone(), text: text.clone(), ts, expires, att: att.clone() }) > 0;
-                let (me, name) = (self.me.clone(), self.p.name.clone());
+                // En attente jusqu'à l'accusé de réception de l'autre.
                 self.contact_mut(&key).dm.push(Message {
-                    id,
+                    id: id.clone(),
                     author: me,
-                    author_name: name,
+                    author_name,
                     text,
                     ts,
                     expires,
-                    pending: !sent,
-                    via_mail: mailed,
+                    pending: true,
+                    via_mail: false,
                     att,
                 });
+                let sent = self.net.as_ref().is_some_and(|n| n.send(&key, wire.clone()));
+                if !sent && self.deposit(&key, &wire, Some(&id)) {
+                    self.mark_mailed(&key, &id);
+                }
             }
             View::Home(None) => {}
         }
@@ -1285,18 +1805,35 @@ impl Session {
     }
 
     fn create_space(&mut self, name: &str) {
-        let mut members = std::collections::BTreeMap::new();
-        members.insert(self.me.clone(), self.p.name.clone());
+        let (secret, me) = self.new_space_id();
+        let alias = if self.incognito { random_pseudonym() } else { String::new() };
+        let shown = if alias.is_empty() { self.p.name.clone() } else { alias.clone() };
         self.p.spaces.push(Space {
-            id: crypto::random_id(),
             name: name.chars().take(48).collect(),
-            owner: self.me.clone(),
+            owner: me.clone(),
             channels: vec![Channel::new("général"), Channel::new("hors-sujet")],
-            members,
-            host: None,
+            members: [(me, shown)].into(),
+            me: secret,
+            alias,
+            ..blank_space()
         });
+        self.enter_last_space();
+    }
+
+    /// Identité neuve pour un espace : (clé secrète, clé publique).
+    fn new_space_id(&mut self) -> (String, String) {
+        let secret = self.new_id();
+        let me = self.id_of(&secret).me.clone();
+        (secret, me)
+    }
+
+    fn enter_last_space(&mut self) {
         self.view = View::Space(self.p.spaces.len() - 1, 0);
         self.dirty = true;
+        self.sync_ids();
+        if let Some(ctx) = self.ctx.clone() {
+            self.show_me(&ctx);
+        }
         self.hello_all();
     }
 
@@ -1306,8 +1843,9 @@ impl Session {
             self.view = View::Space(i, 0);
             return Ok(());
         }
-        let mut members = std::collections::BTreeMap::new();
-        members.insert(self.me.clone(), self.p.name.clone());
+        let (secret, me) = self.new_space_id();
+        let alias = if self.incognito { random_pseudonym() } else { String::new() };
+        let shown = if alias.is_empty() { self.p.name.clone() } else { alias.clone() };
         let mut channels: Vec<Channel> = inv.channels.iter().take(50).map(|c| Channel::new(c)).collect();
         if channels.is_empty() {
             channels.push(Channel::new("général"));
@@ -1317,16 +1855,31 @@ impl Session {
             name: inv.name.chars().take(48).collect(),
             owner: inv.owner,
             channels,
-            members,
+            members: [(me, shown)].into(),
             host: inv.host.clone(),
+            me: secret.clone(),
+            alias,
+            ..blank_space()
         });
-        self.view = View::Space(self.p.spaces.len() - 1, 0);
-        self.dirty = true;
-        self.hello_all();
+        self.enter_last_space();
         if let (Some(h), Some(n)) = (inv.host, &self.net) {
-            n.connect(h, false);
+            n.connect(&self.id_of(&secret), h, false);
         }
         Ok(())
+    }
+
+    /// Quitte un espace : l'identité qui y servait disparaît.
+    fn leave_space(&mut self, si: usize) {
+        if si >= self.p.spaces.len() {
+            return;
+        }
+        let sp = self.p.spaces.remove(si);
+        if self.voice.as_ref().is_some_and(|v| v.room == space_room(&sp.id)) {
+            self.leave_voice();
+        }
+        self.view = View::Home(None);
+        self.dirty = true;
+        self.sync_ids();
     }
 
     fn invite_code(&self, si: usize) -> String {
@@ -1337,7 +1890,7 @@ impl Session {
             name: sp.name.clone(),
             owner: sp.owner.clone(),
             channels: sp.channels.iter().map(|c| c.name.clone()).collect(),
-            host: self.my_addr(),
+            host: Some(self.id_of(&sp.me).me.clone()),
         })
     }
 
@@ -1382,11 +1935,15 @@ impl Session {
             self.online.remove(key);
         } else {
             self.p.blocked.remove(key);
-            if let Some(n) = &self.net {
-                n.connect(key.to_string(), true);
-            }
         }
         self.dirty = true;
+        self.assign_boxes();
+        self.sync_ids();
+        if !block {
+            if let Some(n) = &self.net {
+                n.connect(&self.me_for(key), key.to_string(), true);
+            }
+        }
     }
 
     /// Inactivité de l'ordinateur : statut « Inactif » après 10 min, verrouillage après le délai choisi.
@@ -1427,8 +1984,8 @@ impl Session {
 
     /// Signature post-quantique : exigée dès que la clé de l'auteur est connue.
     fn pq_sig_ok(&self, author: &str, ctx: &[u8], msg: &[u8], sig_b64: &str) -> bool {
-        if author == self.me {
-            return pq::dsa_verify(self.dsa.vk(), ctx, msg, &base64::engine::general_purpose::STANDARD.decode(sig_b64).unwrap_or_default());
+        if let Some(id) = self.my_id(author) {
+            return pq::dsa_verify(id.dsa.vk(), ctx, msg, &base64::engine::general_purpose::STANDARD.decode(sig_b64).unwrap_or_default());
         }
         match self.pinned_vk(author) {
             None => true,
@@ -1441,15 +1998,14 @@ impl Session {
 
     /// Empreinte post-quantique d'une personne (vide si jamais rencontrée).
     fn pq_id(&self, key: &str) -> String {
-        if key == self.me {
-            return pq::dsa_id(self.dsa.vk());
+        if let Some(id) = self.my_id(key) {
+            return pq::dsa_id(id.dsa.vk());
         }
         self.pinned_vk(key).map(|v| pq::dsa_id(&v)).or_else(|| self.p.dsa_ids.get(key).cloned()).unwrap_or_default()
     }
 
-    /// Code ami : clé Ed25519 + empreinte de la clé ML-DSA-65.
-    fn friend_code(&self) -> String {
-        format!("{}-{}", self.me, pq::dsa_id(self.dsa.vk()))
+    fn my_id(&self, key: &str) -> Option<&Arc<LocalId>> {
+        self.ids.values().chain([&self.main]).find(|i| i.me == key)
     }
 
     /// En ligne et pas invisible.
@@ -1458,7 +2014,7 @@ impl Session {
     }
 
     fn status_of(&self, key: &str) -> String {
-        if key == self.me {
+        if self.is_me(key) {
             return self.p.status.clone();
         }
         match self.online.get(key) {
@@ -1469,7 +2025,7 @@ impl Session {
 
     fn set_my_status(&mut self, st: &str, ctx: &egui::Context) {
         self.p.status = st.to_string();
-        set_status(ctx, &self.me, st);
+        self.show_me(ctx);
         self.dirty = true;
         self.hello_all();
     }
@@ -1495,15 +2051,16 @@ impl Session {
     }
 
     fn display_name(&self, key: &str) -> String {
-        if key == self.me {
-            return self.p.name.clone();
+        if self.is_me(key) {
+            return self.my_name(key);
         }
         self.p
             .contacts
             .iter()
             .find(|c| c.key == key)
-            .map(|c| c.name.clone())
-            .or_else(|| self.online.get(key).map(|p| p.name.clone()))
+            .map(|c| if c.nick.is_empty() { c.name.clone() } else { c.nick.clone() })
+            .or_else(|| self.online.get(key).map(|p| p.name.clone()).filter(|n| !n.is_empty()))
+            .or_else(|| self.member_name(key))
             .unwrap_or_else(|| "Inconnu".into())
     }
 }
@@ -1556,6 +2113,19 @@ impl VoileApp {
                     Some(Modal::EditProfile)
                 }
                 Ok("autre") => d.p.contacts.first().map(|c| Modal::User(c.key.clone())),
+                Ok("amis") => {
+                    d.view = View::Home(None);
+                    d.friends_tab = FriendsTab::Add;
+                    d.create_invite("Camille");
+                    let code = d.create_invite("Sacha");
+                    d.last_code = Some(code);
+                    None
+                }
+                Ok("espace") => {
+                    let me = d.me.clone();
+                    d.p.spaces[0].owner = me;
+                    Some(Modal::Invite(d.invite_code(0)))
+                }
                 Ok("reglages") => {
                     d.field = d.p.name.clone();
                     Some(Modal::Settings)
@@ -1656,12 +2226,16 @@ impl eframe::App for VoileApp {
                     v.set_ptt(held);
                 }
                 let t = ctx.input(|i| i.time);
+                if t - s.last_save > 2.0 {
+                    s.save_mailbox();
+                }
                 if s.dirty && t - s.last_save > 2.0 {
                     s.save();
                     s.last_save = t;
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
                     s.save();
+                    s.save_mailbox();
                     // Arrête Tor proprement (et efface ses données d'une session éphémère).
                     if let Some(n) = &s.net {
                         n.shutdown();
@@ -1676,6 +2250,7 @@ impl eframe::App for VoileApp {
                         s.recorder = None;
                         s.player = None;
                         s.save();
+                        s.save_mailbox();
                         if let Some(n) = &s.net {
                             n.shutdown();
                         }
@@ -1684,6 +2259,11 @@ impl eframe::App for VoileApp {
                             zeroize::Zeroize::zeroize(k);
                         }
                         zeroize::Zeroize::zeroize(&mut s.p.secret);
+                        let p = &mut s.p;
+                        let secrets = (p.contacts.iter_mut().map(|c| &mut c.me))
+                            .chain(p.spaces.iter_mut().map(|s| &mut s.me))
+                            .chain(p.invites.iter_mut().map(|i| &mut i.me));
+                        secrets.for_each(|k| zeroize::Zeroize::zeroize(k));
                         let mut w = Welcome::new();
                         if s.idle_locked {
                             w.error = format!(
@@ -1917,7 +2497,7 @@ fn welcome_ui(ctx: &egui::Context, w: &mut Welcome) -> Option<Session> {
                                             cards: Default::default(),
                                             dsas: Default::default(),
                                             dsa_ids: Default::default(),
-                                            blocked: Default::default(),
+                                            blocked: Default::default(), invites: vec![], seen: vec![],
                                         };
                                         match store::save(&p, &key, &salt) {
                                             Ok(()) => result = Some(Session::new(ctx, id, p, Some((key, salt)))),
@@ -1950,7 +2530,7 @@ fn welcome_ui(ctx: &egui::Context, w: &mut Welcome) -> Option<Session> {
                                     cards: Default::default(),
                                     dsas: Default::default(),
                                     dsa_ids: Default::default(),
-                                    blocked: Default::default(),
+                                    blocked: Default::default(), invites: vec![], seen: vec![],
                                 };
                                 result = Some(Session::new(ctx, id, p, None));
                             }
@@ -2150,7 +2730,7 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> egui::Response {
 fn space_sidebar(ui: &mut egui::Ui, s: &mut Session, si: usize, ci: usize) {
     let name = s.p.spaces[si].name.clone();
     let header = sidebar_header(ui, &name);
-    let owner = s.p.spaces[si].owner == s.me;
+    let owner = s.is_me(&s.p.spaces[si].owner);
     if header.clicked() {
         s.modal = Some(Modal::Invite(s.invite_code(si)));
     }
@@ -2216,7 +2796,7 @@ fn home_sidebar(ui: &mut egui::Ui, s: &mut Session) {
         ui.painter().text(
             rect.left_center() + Vec2::new(8.0, 0.0),
             Align2::LEFT_CENTER,
-            "Ajouter un contact par adresse",
+            "Ajouter un ami",
             FontId::proportional(13.0),
             MUTED,
         );
@@ -2389,18 +2969,20 @@ fn members_panel(ctx: &egui::Context, s: &mut Session, si: usize) {
         .show(ctx, |ui| {
             let mut s_open: Option<String> = None;
             let sp = &s.p.spaces[si];
+            let me = s.id_of(&sp.me).me.clone();
+            let my_name = s.my_name(&me);
             let mut on: Vec<(String, String)> = vec![];
             let mut off: Vec<(String, String)> = vec![];
             for (k, n) in &sp.members {
-                let name = if *k == s.me { s.p.name.clone() } else { n.clone() };
-                if *k == s.me || s.visible(k) {
+                let name = if *k == me { my_name.clone() } else { n.clone() };
+                if *k == me || s.visible(k) {
                     on.push((k.clone(), name));
                 } else {
                     off.push((k.clone(), name));
                 }
             }
-            if !sp.members.contains_key(&s.me) {
-                on.push((s.me.clone(), s.p.name.clone()));
+            if !sp.members.contains_key(&me) {
+                on.push((me.clone(), my_name));
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (title, list, online) in [("EN LIGNE", &on, true), ("HORS LIGNE", &off, false)] {
@@ -2428,7 +3010,7 @@ fn members_panel(ctx: &egui::Context, s: &mut Session, si: usize) {
                 }
             });
             if let Some(k) = s_open {
-                s.modal = Some(if k == s.me { Modal::Me } else { Modal::User(k) });
+                s.modal = Some(if s.is_me(&k) { Modal::Me } else { Modal::User(k) });
             }
         });
 }
@@ -2484,7 +3066,7 @@ fn chat_view(ctx: &egui::Context, s: &mut Session) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 timer_combo(ui, s);
                 if let Some(k) = &verified_key {
-                    let room = dm_room(&s.me, k);
+                    let room = s.call_room(k);
                     let in_call = s.voice.as_ref().map(|v| v.room == room).unwrap_or(false);
                     if in_call {
                         if danger_button(ui, "Raccrocher").clicked() {
@@ -2504,7 +3086,7 @@ fn chat_view(ctx: &egui::Context, s: &mut Session) {
         });
         video_stage(ui, s);
         if let Some(k) = verified_key.clone() {
-            let room = dm_room(&s.me, &k);
+            let room = s.call_room(&k);
             let in_call = s.voice.as_ref().map(|v| v.room == room).unwrap_or(false);
             let they_in = s.voice_rooms.get(&room).map(|r| r.contains_key(&k)).unwrap_or(false);
             if in_call || they_in {
@@ -2654,7 +3236,8 @@ fn welcome_banner(ui: &mut egui::Ui, title: &str) {
 }
 
 fn message_row(ui: &mut egui::Ui, s: &mut Session, m: &Message, grouped: bool) {
-    let name = if m.author == s.me { s.p.name.clone() } else { m.author_name.clone() };
+    let mine = s.is_me(&m.author);
+    let name = if mine { s.my_name(&m.author) } else { m.author_name.clone() };
     let mut open_user = false;
     let resp = egui::Frame::new()
         .inner_margin(egui::Margin { left: 16, right: 48, top: if grouped { 1 } else { 12 }, bottom: 1 })
@@ -2692,7 +3275,10 @@ fn message_row(ui: &mut egui::Ui, s: &mut Session, m: &Message, grouped: bool) {
                     if let Some(a) = &m.att {
                         attachment_view(ui, s, &m.id, a);
                     }
-                    if m.via_mail && m.author == s.me {
+                    let there = matches!(&s.view, View::Home(Some(k)) if s.online.contains_key(k));
+                    if m.pending && there {
+                        ui.label(RichText::new("Envoi…").size(11.5).color(MUTED));
+                    } else if m.via_mail && mine {
                         ui.label(
                             RichText::new("📮 Scellé dans une boîte aux lettres : il arrivera dès que la personne se connectera")
                                 .size(11.5)
@@ -2709,7 +3295,7 @@ fn message_row(ui: &mut egui::Ui, s: &mut Session, m: &Message, grouped: bool) {
         ui.painter().rect_filled(resp.rect, 0.0, Color32::from_black_alpha(18));
     }
     if open_user {
-        s.modal = Some(if m.author == s.me { Modal::Me } else { Modal::User(m.author.clone()) });
+        s.modal = Some(if mine { Modal::Me } else { Modal::User(m.author.clone()) });
     }
 }
 
@@ -2849,13 +3435,7 @@ fn friends_view(ctx: &egui::Context, s: &mut Session) {
                         .p
                         .contacts
                         .iter()
-                        .map(|c| (c.key.clone(), c.name.clone(), s.visible(&c.key), c.verified))
-                        .chain(
-                            s.online
-                                .iter()
-                                .filter(|(k, _)| !s.p.contacts.iter().any(|c| &c.key == *k))
-                                .map(|(k, p)| (k.clone(), p.name.clone(), true, false)),
-                        )
+                        .map(|c| (c.key.clone(), s.display_name(&c.key), s.visible(&c.key), c.verified))
                         .filter(|(_, _, on, _)| tab == FriendsTab::All || *on)
                         .collect();
                     let title = if tab == FriendsTab::Online { "EN LIGNE" } else { "TOUS LES CONTACTS" };
@@ -2865,7 +3445,7 @@ fn friends_view(ctx: &egui::Context, s: &mut Session) {
                         ui.add_space(60.0);
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("Personne par ici pour l'instant.").size(16.0).color(MUTED));
-                            ui.label(RichText::new("Partagez votre adresse ou ajoutez celle d'un ami.").color(MUTED));
+                            ui.label(RichText::new("Créez un code ami, ou collez celui qu'on vous a donné.").color(MUTED));
                         });
                     }
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2908,91 +3488,132 @@ fn friends_view(ctx: &egui::Context, s: &mut Session) {
     });
 }
 
+/// Case à cocher commune aux ajouts d'amis et aux espaces.
+fn incognito_box(ui: &mut egui::Ui, s: &mut Session) {
+    ui.checkbox(&mut s.incognito, "Incognito : pseudonyme au hasard, sans photo ni description")
+        .on_hover_text("Sans cela, vos contacts voient le même pseudonyme et la même photo, et pourraient vous reconnaître en les comparant.");
+}
+
 fn add_friend(ui: &mut egui::Ui, s: &mut Session) {
-    ui.label(RichText::new("AJOUTER UN AMI").size(15.0).strong().color(Color32::WHITE));
-    ui.label(
-        RichText::new("Collez le code ami de la personne. C'est tout : Voile la retrouve tout seul, où qu'elle soit, même derrière une box internet. Comparez ensuite vos numéros de sécurité.")
-            .color(MUTED),
-    );
-    ui.add_space(10.0);
-    let mut go = false;
-    ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(ui.available_width() - 200.0, 40.0), |ui| {
-            let r = text_field(ui, &mut s.add_addr, "Code ami (collez-le en entier)", false);
-            go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        });
-        go |= accent_button(ui, "Ajouter").clicked();
-    });
-    if go && !s.add_addr.trim().is_empty() {
-        let raw = s.add_addr.trim().to_lowercase();
-        let full: String = raw.trim_start_matches("voile-ami:").chars().filter(|c| !c.is_whitespace()).collect();
-        // Code ami = clé (64 caractères) + « - » + empreinte post-quantique (32 caractères).
-        let (code, pq_expect) = match full.split_once('-') {
-            Some((k, p)) if crate::net::is_key(k) && p.len() == 32 && p.chars().all(|c| c.is_ascii_hexdigit()) => (k.to_string(), Some(p.to_string())),
-            _ => (full.clone(), None),
-        };
-        let now_t = ui.input(|i| i.time);
-        if crate::net::is_key(&code) {
-            if code == s.me {
-                s.toast = Some(("C'est votre propre code.".into(), now_t + 4.0));
-            } else {
-                let c = s.contact_mut(&code);
-                if c.name == "Inconnu" {
-                    c.name = "Nouveau contact".into();
-                }
-                c.addr = Some(code.clone());
-                if let Some(p) = pq_expect {
-                    if !s.p.dsas.contains_key(&code) {
-                        s.p.dsa_ids.insert(code.clone(), p);
-                    }
-                }
-                s.dirty = true;
-                if let Some(n) = &s.net {
-                    n.connect(code.clone(), false);
-                }
-                s.toast = Some(("Contact ajouté. Connexion automatique en cours…".into(), now_t + 5.0));
-                s.add_addr.clear();
-            }
-        } else if code.contains(':') {
-            // Adresse ip:port ou .onion:port, pour les réseaux locaux ou Tor.
-            if let Some(n) = &s.net {
-                n.connect(code.clone(), false);
-            }
-            s.toast = Some((format!("Connexion à {code}…"), now_t + 4.0));
-            s.add_addr.clear();
-        } else {
-            s.toast = Some(("Ce code ami n'est pas valide : collez-le en entier (97 caractères).".into(), now_t + 5.0));
-        }
-    }
-    ui.add_space(24.0);
-    let code = s.friend_code();
-    let fp = crypto::fingerprint(&s.me);
-    egui::Frame::new().fill(SIDEBAR).corner_radius(8.0).inner_margin(16.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("VOTRE CODE AMI : À ENVOYER À VOS AMIS").size(12.0).strong().color(MUTED));
+    let now_t = ui.input(|i| i.time);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.label(RichText::new("INVITER UN AMI").size(15.0).strong().color(Color32::WHITE));
+        ui.label(
+            RichText::new("Chaque ami reçoit un code différent, qui ne marche qu'une fois. Voile crée une identité rien que pour lui : vos amis ne peuvent pas découvrir qu'ils parlent à la même personne en comparant leurs codes.")
+                .color(MUTED),
+        );
+        ui.add_space(8.0);
+        incognito_box(ui, s);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&code).monospace().size(12.5).color(Color32::WHITE));
-            if ui.small_button("Copier").clicked() {
-                ui.ctx().copy_text(code.clone());
+            ui.allocate_ui(Vec2::new(ui.available_width() - 200.0, 40.0), |ui| {
+                text_field(ui, &mut s.field, "Pour qui ? (facultatif, visible de vous seul)", false);
+            });
+            if accent_button(ui, "Créer un code").clicked() {
+                if s.p.invites.len() >= 20 {
+                    s.toast = Some(("Trop de codes en attente : supprimez-en un d'abord.".into(), now_t + 4.0));
+                } else {
+                    let nick = std::mem::take(&mut s.field);
+                    let code = s.create_invite(&nick);
+                    ui.ctx().copy_text(code.clone());
+                    s.last_code = Some(code);
+                    s.toast = Some(("Code créé et copié : envoyez-le à une seule personne.".into(), now_t + 5.0));
+                }
             }
         });
+        if !s.p.invites.is_empty() {
+            ui.add_space(8.0);
+            egui::Frame::new().fill(SIDEBAR).corner_radius(8.0).inner_margin(16.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("CODES EN ATTENTE").size(12.0).strong().color(MUTED));
+                let mut drop: Option<String> = None;
+                for inv in s.p.invites.iter().rev() {
+                    let id = s.id_of(&inv.me);
+                    let code = id.code();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let who = if inv.nick.is_empty() { "Sans nom" } else { &inv.nick };
+                        ui.label(RichText::new(who).strong().color(Color32::WHITE));
+                        let ready = s.net.as_ref().map(|n| n.is_reachable(&id.me)).unwrap_or(true);
+                        dot_label(ui, if ready { "prêt" } else { "mise en ligne…" }, if ready { GREEN } else { MUTED }, 12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Supprimer").clicked() {
+                                drop = Some(inv.me.clone());
+                            }
+                            if ui.small_button("Copier").clicked() {
+                                ui.ctx().copy_text(code.clone());
+                            }
+                        });
+                    });
+                    if s.last_code.as_ref() == Some(&code) {
+                        ui.add(egui::Label::new(RichText::new(&code).monospace().size(12.0).color(TEXT)).wrap());
+                    }
+                }
+                if let Some(me) = drop {
+                    s.p.invites.retain(|i| i.me != me);
+                    s.dirty = true;
+                    s.sync_ids();
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Le premier qui utilise un code devient le contact ; le code ne sert alors plus à personne d'autre. Gardez Voile ouvert pour que votre ami puisse vous joindre.").size(12.5).color(MUTED));
+            });
+        }
+        ui.add_space(24.0);
+        ui.label(RichText::new("VOUS AVEZ REÇU UN CODE ?").size(15.0).strong().color(Color32::WHITE));
+        ui.label(RichText::new("Collez-le ici. Comparez ensuite vos numéros de sécurité de vive voix.").color(MUTED));
+        ui.add_space(8.0);
+        let mut go = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Votre empreinte :").color(MUTED));
-            ui.label(RichText::new(&fp).monospace().color(Color32::WHITE));
+            ui.allocate_ui(Vec2::new(ui.available_width() - 200.0, 40.0), |ui| {
+                let r = text_field(ui, &mut s.add_addr, "Code ami (collez-le en entier)", false);
+                go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            go |= accent_button(ui, "Ajouter").clicked();
         });
-        ui.add_space(6.0);
+        if go && !s.add_addr.trim().is_empty() {
+            use_code(s, now_t);
+        }
+        ui.add_space(20.0);
         let text = if s.p.settings.tor {
             "Mode anonyme : Voile trouve vos amis par Tor avec ce seul code. Personne ne voit votre adresse IP ni à qui vous parlez. La première connexion peut prendre une minute."
         } else if s.p.settings.hide_ip {
             "Connexion rapide par un relais chiffré : vos contacts ne voient pas votre adresse IP, mais le relais la voit. Les amis en mode anonyme sont joints par Tor."
         } else {
-            "Connexion directe quand c'est possible : plus rapide, mais vos contacts peuvent voir votre adresse IP."
+            "Connexion directe quand c'est possible : plus rapide, mais vos contacts peuvent voir votre adresse IP, et se rendre compte qu'ils parlent à la même personne."
         };
         ui.label(RichText::new(text).size(12.5).color(MUTED));
-        ui.label(RichText::new("🔒 Chiffrement hybride post-quantique (X25519 + ML-KEM-768)").size(12.5).color(MUTED));
-        ui.label(RichText::new("🔏 Signatures hybrides post-quantiques (Ed25519 + ML-DSA-65)").size(12.5).color(MUTED));
+        ui.label(RichText::new("🔒 Chiffrement et signatures hybrides post-quantiques").size(12.5).color(MUTED));
     });
+}
+
+/// Ajoute un contact à partir de ce qui a été collé.
+fn use_code(s: &mut Session, now_t: f64) {
+    let raw = s.add_addr.trim().to_lowercase();
+    let full: String = raw.trim_start_matches("voile-ami:").chars().filter(|c| !c.is_whitespace()).collect();
+    // Code ami = clé (64 caractères) + « - » + empreinte post-quantique (32 caractères).
+    let (code, pq_expect) = match full.split_once('-') {
+        Some((k, p)) if crate::net::is_key(k) && p.len() == 32 && p.chars().all(|c| c.is_ascii_hexdigit()) => (k.to_string(), Some(p.to_string())),
+        _ => (full.clone(), None),
+    };
+    if crate::net::is_key(&code) {
+        let msg = match s.add_by_code(&code, pq_expect, "") {
+            Ok(()) => {
+                s.add_addr.clear();
+                "Contact ajouté. Connexion automatique en cours…".to_string()
+            }
+            Err(e) => e,
+        };
+        s.toast = Some((msg, now_t + 5.0));
+    } else if code.contains(':') && !s.p.settings.tor {
+        // Adresse ip:port, pour les réseaux locaux : sous l'identité commune.
+        if let Some(n) = &s.net {
+            n.connect(&s.main, code.clone(), false);
+        }
+        s.toast = Some((format!("Connexion à {code}…"), now_t + 4.0));
+        s.add_addr.clear();
+    } else {
+        s.toast = Some(("Ce code ami n'est pas valide : collez-le en entier (97 caractères).".into(), now_t + 5.0));
+    }
 }
 
 fn modal_window(ctx: &egui::Context, title: &str, open: &mut bool, add: impl FnOnce(&mut egui::Ui)) {
@@ -3056,7 +3677,8 @@ fn rgb(c: u32) -> Color32 {
 /// Carte de profil : bannière, grande photo, nom, statut, à propos.
 fn profile_card(ui: &mut egui::Ui, s: &Session, key: &str) {
     let name = s.display_name(key);
-    let (bio, banner) = if key == s.me {
+    let mine = s.is_me(key);
+    let (bio, banner) = if mine {
         (s.p.bio.clone(), s.p.banner)
     } else {
         s.p.cards.get(key).map(|c| (c.bio.clone(), c.banner)).unwrap_or_default()
@@ -3066,7 +3688,7 @@ fn profile_card(ui: &mut egui::Ui, s: &Session, key: &str) {
     let top = egui::Rect::from_min_size(r.min, Vec2::new(w, 64.0));
     ui.painter().rect_filled(top, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, if banner == 0 { color_for(key) } else { rgb(banner) });
     let st = s.status_of(key);
-    let online = key == s.me || st != "offline";
+    let online = mine || st != "offline";
     let c = egui::pos2(r.left() + 52.0, top.bottom());
     ui.painter().circle_filled(c, 44.0, MAIN);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(c, Vec2::splat(80.0))));
@@ -3084,7 +3706,21 @@ fn profile_card(ui: &mut egui::Ui, s: &Session, key: &str) {
             ui.label(RichText::new("À PROPOS DE MOI").size(11.5).strong().color(Color32::WHITE));
             ui.add(egui::Label::new(RichText::new(&bio).size(14.0).color(TEXT)).wrap());
         }
-        if key != s.me {
+        if !mine {
+            if let Some(c) = s.p.contacts.iter().find(|c| c.key == key) {
+                if !c.nick.is_empty() {
+                    ui.label(RichText::new(format!("Se présente comme « {} »", c.name)).size(12.0).color(MUTED));
+                }
+                let (text, col) = if c.me.is_empty() {
+                    ("Identité commune à vos anciens contacts : échangez un nouveau code pour la séparer", Color32::from_rgb(0xF0, 0xB2, 0x32))
+                } else if s.p.spaces.iter().any(|sp| sp.me == c.me) {
+                    ("Vous vous parlez sous votre identité de l'espace", MUTED)
+                } else {
+                    ("🎭 Identité réservée à ce contact", GREEN)
+                };
+                ui.label(RichText::new(text).size(12.0).color(col));
+                ui.label(RichText::new(format!("Cette personne vous voit sous le nom « {} »", s.my_name(&s.id_of(&c.me).me))).size(12.0).color(MUTED));
+            }
             let v = s.p.contacts.iter().any(|c| c.key == key && c.verified);
             ui.add_space(4.0);
             ui.label(RichText::new(if v { "✔ Identité vérifiée" } else { "Identité pas encore vérifiée" }).size(12.0).color(if v { GREEN } else { MUTED }));
@@ -3125,7 +3761,10 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
     match modal {
         Modal::AddSpace => modal_window(ctx, "Créer ou rejoindre un espace", &mut open, |ui| {
             ui.label(RichText::new("Un espace regroupe des salons. Il n'est hébergé nulle part : ses membres se relaient les messages.").color(MUTED));
-            ui.add_space(10.0);
+            ui.label(RichText::new("Vous y aurez une identité à part, sans lien avec vos contacts ni vos autres espaces.").color(MUTED));
+            ui.add_space(6.0);
+            incognito_box(ui, s);
+            ui.add_space(8.0);
             field_label(ui, "NOM DU NOUVEL ESPACE");
             text_field(ui, &mut s.field, "Ex. Atelier", false);
             ui.add_space(6.0);
@@ -3167,7 +3806,23 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                     ui.ctx().copy_text(code.clone());
                 }
             });
-            keep = Some(Modal::Invite(code.clone()));
+            let mut shown = Some(code.clone());
+            if let View::Space(si, _) = s.view {
+                ui.add_space(14.0);
+                if s.is_me(&s.p.spaces[si].owner) {
+                    if ui.button("🔄 Renouveler l'invitation").clicked() {
+                        s.renew_space(si, None);
+                        shown = Some(s.invite_code(si));
+                    }
+                    ui.label(RichText::new("Les anciens codes cessent de marcher. Les membres actuels restent.").size(12.0).color(MUTED));
+                    ui.add_space(6.0);
+                }
+                if ui.add(egui::Button::new(RichText::new("Quitter cet espace").color(RED))).on_hover_text("Efface l'espace de cet appareil, ainsi que l'identité que vous y utilisiez").clicked() {
+                    s.leave_space(si);
+                    shown = None;
+                }
+            }
+            keep = shown.map(Modal::Invite);
         }),
         Modal::NewChannel => modal_window(ctx, "Créer un salon", &mut open, |ui| {
             field_label(ui, "NOM DU SALON");
@@ -3188,11 +3843,12 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
         }),
         Modal::Verify(key) => modal_window(ctx, "Vérifier l'identité", &mut open, |ui| {
             let name = s.display_name(&key);
+            let me = s.me_for(&key).me.clone();
             ui.label(RichText::new(format!("Comparez ce numéro avec {name}, de vive voix ou en personne. S'il est identique des deux côtés, personne ne s'est interposé.")).color(MUTED));
             ui.add_space(10.0);
             egui::Frame::new().fill(RAIL).corner_radius(6.0).inner_margin(14.0).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(crypto::safety_number(&s.me, &s.pq_id(&s.me), &key, &s.pq_id(&key))).monospace().size(20.0).color(Color32::WHITE));
+                    ui.label(RichText::new(crypto::safety_number(&me, &s.pq_id(&me), &key, &s.pq_id(&key))).monospace().size(20.0).color(Color32::WHITE));
                 });
             });
             ui.add_space(6.0);
@@ -3274,9 +3930,6 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                 field_label(ui, "PROXY SOCKS5 POUR LES ADRESSES IP:PORT");
                 changed |= text_field(ui, &mut s.p.settings.proxy, "Vide = connexion directe", false).changed();
                 ui.label(RichText::new("Avec un proxy, les codes amis passent par le Tor de Voile.").size(12.0).color(MUTED));
-                ui.add_space(8.0);
-                field_label(ui, "ADRESSE À METTRE DANS LES INVITATIONS");
-                changed |= text_field(ui, &mut s.p.settings.public_addr, "Vide = votre code ami", false).changed();
             }
             ui.add_space(12.0);
             ui.label(RichText::new("MESSAGES HORS LIGNE").size(12.0).strong().color(Color32::WHITE));
@@ -3284,13 +3937,13 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                 .checkbox(&mut s.p.settings.serve_mailbox, "Servir de boîte aux lettres à mes contacts (au prochain démarrage)")
                 .changed();
             ui.label(
-                RichText::new("Garde jusqu'à 7 jours des messages scellés pour ceux qui sont absents. Vous ne pouvez ni les lire ni savoir qui les envoie.")
+                RichText::new("Garde jusqu'à 7 jours des messages scellés, même si vous fermez Voile. Vous ne pouvez ni les lire, ni savoir qui les envoie, ni pour qui ils sont.")
                     .size(12.0)
                     .color(MUTED),
             );
             ui.add_space(4.0);
-            field_label(ui, "BOÎTES AUX LETTRES À JOINDRE (CODES SÉPARÉS PAR DES VIRGULES)");
-            if text_field(ui, &mut s.field2, "Code d'une boîte aux lettres toujours allumée", false).changed() {
+            field_label(ui, "MA BOÎTE AUX LETTRES (CODE D'UNE BOÎTE TOUJOURS ALLUMÉE)");
+            if text_field(ui, &mut s.field2, "Vide = vos contacts gardent votre courrier", false).changed() {
                 s.p.settings.relays =
                     s.field2.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).take(10).collect();
                 changed = true;
@@ -3386,9 +4039,9 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                         s.bio_edit = s.p.bio.clone();
                         next = Some(Modal::EditProfile);
                     }
-                    if ui.add(egui::Button::new("📋 Copier mon code ami").min_size(Vec2::new(0.0, 30.0))).clicked() {
-                        ui.ctx().copy_text(s.friend_code());
-                        s.toast = Some(("Code ami copié".into(), ui.input(|i| i.time) + 3.0));
+                    if ui.add(egui::Button::new("➕ Inviter un ami").min_size(Vec2::new(0.0, 30.0))).clicked() {
+                        s.view = View::Home(None);
+                        s.friends_tab = FriendsTab::Add;
                         next = None;
                     }
                 });
@@ -3415,7 +4068,7 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                         match media::avatar_from_path(&path) {
                             Ok(b64) => {
                                 s.p.avatar = b64;
-                                set_face(ui.ctx(), &me, &s.p.avatar);
+                                s.show_me(ui.ctx());
                                 s.dirty = true;
                                 s.hello_all();
                             }
@@ -3425,7 +4078,7 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                 }
                 if !s.p.avatar.is_empty() && ui.add(egui::Button::new("Retirer la photo").min_size(Vec2::new(0.0, 32.0))).clicked() {
                     s.p.avatar.clear();
-                    set_face(ui.ctx(), &me, "");
+                    s.show_me(ui.ctx());
                     s.dirty = true;
                     s.hello_all();
                 }
@@ -3502,7 +4155,8 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                     s.contact_mut(&key);
                     s.view = View::Home(Some(key.clone()));
                     let ctx = ui.ctx().clone();
-                    s.join_voice(dm_room(&s.me, &key), &ctx);
+                    let room = s.call_room(&key);
+                    s.join_voice(room, &ctx);
                     done = true;
                 }
                 if !verified && ui.add(egui::Button::new("🔐 Vérifier").min_size(Vec2::new(0.0, 32.0))).clicked() {
@@ -3525,10 +4179,57 @@ fn modals(ctx: &egui::Context, s: &mut Session, action: &mut Action) {
                 .on_hover_text("Refuse ses connexions et masque ses messages, même dans les espaces")
                 .clicked()
             {
-                if s.voice.as_ref().map(|v| v.room == dm_room(&s.me, &key)).unwrap_or(false) {
+                if s.voice.as_ref().map(|v| v.room == s.call_room(&key)).unwrap_or(false) {
                     s.leave_voice();
                 }
                 s.set_blocked(&key, true);
+            }
+            let mut fix: Option<(String, String)> = None;
+            if let Some(c) = s.p.contacts.iter_mut().find(|c| c.key == key) {
+                ui.add_space(10.0);
+                field_label(ui, "NOM QUE VOUS LUI DONNEZ (VISIBLE DE VOUS SEUL)");
+                let mut nick = c.nick.clone();
+                if text_field(ui, &mut nick, "Facultatif", false).changed() {
+                    c.nick = nick.chars().take(32).collect();
+                    s.dirty = true;
+                }
+                let c = s.p.contacts.iter().find(|c| c.key == key).unwrap();
+                let own = !c.me.is_empty() && !s.p.spaces.iter().any(|sp| sp.me == c.me);
+                if own {
+                    let mut on = !c.alias.is_empty();
+                    ui.add_space(4.0);
+                    if ui.checkbox(&mut on, "Incognito avec cette personne").on_hover_text("Elle voit un pseudonyme au hasard, sans votre photo").changed() {
+                        fix = Some((key.clone(), if on { random_pseudonym() } else { String::new() }));
+                    }
+                }
+                ui.add_space(8.0);
+                let tip = if own { "L'identité réservée à cette personne est détruite : elle ne pourra plus jamais vous joindre" } else { "Efface la conversation de cet appareil" };
+                if ui.add(egui::Button::new(RichText::new("🗑 Supprimer ce contact").color(RED))).on_hover_text(tip).clicked() {
+                    s.remove_contact(&key);
+                    done = true;
+                }
+            }
+            if let Some((k, alias)) = fix {
+                if let Some(c) = s.p.contacts.iter_mut().find(|c| c.key == k) {
+                    c.alias = alias;
+                }
+                s.dirty = true;
+                s.show_me(ui.ctx());
+                s.send_hello(&k);
+            }
+            if let View::Space(si, _) = s.view {
+                let sp = &s.p.spaces[si];
+                if s.is_me(&sp.owner) && sp.members.contains_key(&key) {
+                    ui.add_space(8.0);
+                    if ui
+                        .add(egui::Button::new(RichText::new(format!("Exclure de « {} »", sp.name)).color(RED)))
+                        .on_hover_text("L'espace change de clé secrète : cette personne n'en reçoit plus rien, et son invitation ne marche plus")
+                        .clicked()
+                    {
+                        s.renew_space(si, Some(&key));
+                        done = true;
+                    }
+                }
             }
             if !done {
                 keep = Some(Modal::User(key.clone()));
@@ -3608,7 +4309,7 @@ fn voice_members(ui: &mut egui::Ui, s: &mut Session, room: &str) {
                 }
             });
         });
-        if k != s.me {
+        if !s.is_me(&k) {
             if let Some(v) = &s.voice {
                 if v.room == room {
                     resp.context_menu(|ui| {
@@ -3776,4 +4477,233 @@ fn call_panel(ui: &mut egui::Ui, s: &mut Session, room: &str, other: &str, in_ca
             }
         });
     });
+}
+
+/// Sessions complètes qui dialoguent sur un faux réseau.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn person(name: &str) -> Session {
+        let p = Profile {
+            secret: String::new(), name: name.into(), contacts: vec![], spaces: vec![], settings: Settings::default(),
+            kems: Default::default(), avatar: String::new(), bio: String::new(), status: "online".into(), banner: 0,
+            cards: Default::default(), dsas: Default::default(), dsa_ids: Default::default(), blocked: Default::default(),
+            invites: vec![], seen: vec![],
+        };
+        Session::new(&egui::Context::default(), crypto::new_identity(), p, None)
+    }
+
+    /// Ferme puis rouvre l'application avec le même coffre.
+    fn restart(s: Session) -> Session {
+        s.net.as_ref().unwrap().shutdown();
+        let (id, mut p) = (s.main.sk.clone(), s.p.clone());
+        for c in &mut p.contacts {
+            c.dm.retain(|m| m.pending);
+        }
+        drop(s);
+        Session::new(&egui::Context::default(), id, p, None)
+    }
+
+    /// Fait vivre tout le monde jusqu'à ce que `ok` soit vrai.
+    fn until(all: &mut [&mut Session], what: &str, mut ok: impl FnMut(&mut [&mut Session]) -> bool) {
+        let end = Instant::now() + Duration::from_secs(40);
+        let ctx = egui::Context::default();
+        while !ok(all) {
+            assert!(Instant::now() < end, "délai dépassé : {what}");
+            for s in all.iter_mut() {
+                s.handle_events(&ctx);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn add(from: &mut Session, code: &str) {
+        let (k, pq) = code.split_once('-').unwrap();
+        // L'adresse vient d'être créée : le faux réseau la publie dans un autre fil.
+        std::thread::sleep(Duration::from_millis(200));
+        from.add_by_code(k, Some(pq.into()), "").unwrap();
+    }
+
+    fn befriend(a: &mut Session, b: &mut Session) {
+        let (na, nb) = (a.p.contacts.len(), b.p.contacts.len());
+        let code = a.create_invite("");
+        add(b, &code);
+        until(&mut [a, b], "rencontre", |s| {
+            s[0].p.contacts.len() > na && s[1].p.contacts.len() > nb
+                && s.iter().all(|x| x.p.contacts.last().is_some_and(|c| x.p.kems.contains_key(&c.key) && c.name != "Nouveau contact" && c.serves))
+        });
+    }
+
+    fn say(s: &mut Session, to: usize, text: &str) {
+        s.view = View::Home(Some(s.p.contacts[to].key.clone()));
+        s.input = text.into();
+        s.send_current();
+    }
+
+    fn heard(s: &Session, text: &str) -> usize {
+        s.p.contacts.iter().flat_map(|c| &c.dm).filter(|m| m.text == text && !s.is_me(&m.author)).count()
+    }
+
+    #[test]
+    fn each_contact_sees_another_identity() {
+        let (mut a, mut b, mut c) = (person("Alice"), person("Bob"), person("Chloé"));
+        befriend(&mut a, &mut b);
+        befriend(&mut a, &mut c);
+        // Ce que Bob et Chloé savent d'Alice n'a rien en commun, ni avec son identité principale.
+        let (kb, kc) = (b.p.contacts[0].key.clone(), c.p.contacts[0].key.clone());
+        assert_ne!(kb, kc);
+        assert!(kb != a.me && kc != a.me);
+        assert_ne!(b.p.kems[&kb], c.p.kems[&kc]);
+        assert_ne!(b.p.dsas[&kb], c.p.dsas[&kc]);
+        assert_ne!(a.p.contacts[0].me, a.p.contacts[1].me);
+        // Le numéro de sécurité est le même des deux côtés.
+        let num = |s: &Session| {
+            let k = &s.p.contacts[0].key;
+            let me = s.me_for(k).me.clone();
+            crypto::safety_number(&me, &s.pq_id(&me), k, &s.pq_id(k))
+        };
+        assert_eq!(num(&a), num(&b));
+        // Un message arrive, est confirmé, et n'apparaît que chez Bob.
+        say(&mut a, 0, "coucou Bob");
+        assert!(a.p.contacts[0].dm[0].pending);
+        until(&mut [&mut a, &mut b, &mut c], "message confirmé", |s| heard(s[1], "coucou Bob") == 1 && !s[0].p.contacts[0].dm[0].pending);
+        assert_eq!(heard(&c, "coucou Bob"), 0);
+    }
+
+    #[test]
+    fn invite_works_only_once() {
+        let (mut a, mut b, mut c) = (person("Alice"), person("Bob"), person("Chloé"));
+        let code = a.create_invite("Bobby");
+        add(&mut b, &code);
+        until(&mut [&mut a, &mut b], "premier usage", |s| s[0].p.contacts.len() == 1 && !s[1].online.is_empty());
+        assert!(a.p.invites.is_empty());
+        assert_eq!(a.display_name(&a.p.contacts[0].key), "Bobby");
+        add(&mut c, &code);
+        let end = Instant::now() + Duration::from_secs(2);
+        until(&mut [&mut a, &mut b, &mut c], "second usage", |_| Instant::now() > end);
+        assert_eq!(a.p.contacts.len(), 1);
+        assert_eq!(a.online.len(), 1);
+        // Chloé ne reçoit rien : ni nom, ni photo, ni clé pour écrire.
+        assert!(c.p.kems.is_empty() && c.p.cards.is_empty());
+    }
+
+    #[test]
+    fn incognito_hides_the_profile() {
+        let (mut a, mut b) = (person("Alice"), person("Bob"));
+        a.p.bio = "ma vie".into();
+        a.incognito = true;
+        befriend(&mut a, &mut b);
+        let k = b.p.contacts[0].key.clone();
+        assert_ne!(b.p.contacts[0].name, "Alice");
+        assert_eq!(b.p.contacts[0].name, a.p.contacts[0].alias);
+        assert_eq!(b.p.cards[&k].bio, "");
+    }
+
+    #[test]
+    fn removing_a_contact_destroys_the_identity() {
+        let (mut a, mut b) = (person("Alice"), person("Bob"));
+        befriend(&mut a, &mut b);
+        let (kb, old) = (a.p.contacts[0].key.clone(), b.p.contacts[0].key.clone());
+        a.remove_contact(&kb);
+        until(&mut [&mut a, &mut b], "départ", |s| s[0].online.is_empty() && s[1].online.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        b.net.as_ref().unwrap().connect(&b.me_for(&old), old.clone(), false);
+        let end = Instant::now() + Duration::from_secs(1);
+        until(&mut [&mut a, &mut b], "nouvel essai", |_| Instant::now() > end);
+        assert!(a.online.is_empty() && a.p.contacts.is_empty() && a.ids.is_empty());
+    }
+
+    /// Bob est absent. Alice lui écrit : la lettre attend chez Chloé, amie de Bob, qu'Alice ne connaît pas.
+    #[test]
+    fn letters_wait_at_a_friend_of_the_absent() {
+        let (mut a, mut b, mut c) = (person("Alice"), person("Bob"), person("Chloé"));
+        befriend(&mut b, &mut a);
+        befriend(&mut b, &mut c);
+        b.reconnect_all();
+        until(&mut [&mut a, &mut b, &mut c], "boîte annoncée", |s| !s[0].p.contacts[0].boxes.is_empty());
+        // Alice et Chloé ne voient pas la même boîte.
+        assert_ne!(b.p.contacts[0].mail.addr, b.p.contacts[1].mail.addr);
+        b.net.as_ref().unwrap().shutdown();
+        until(&mut [&mut a, &mut c], "Bob parti", |s| s.iter().all(|x| x.online.is_empty()));
+        say(&mut a, 0, "à ton retour");
+        until(&mut [&mut a, &mut c], "lettre déposée", |s| s[0].p.contacts[0].dm[0].via_mail);
+        assert_eq!(c.net.as_ref().unwrap().mailbox_stats(), (1, 1));
+        assert_eq!(heard(&c, "à ton retour"), 0);
+        // Alice part, Bob revient : il reçoit la lettre sans qu'Alice soit là.
+        a.net.as_ref().unwrap().shutdown();
+        let mut b = restart(b);
+        until(&mut [&mut b, &mut c], "lettre reçue", |s| heard(s[0], "à ton retour") == 1);
+        until(&mut [&mut b, &mut c], "boîte vidée", |s| s[1].net.as_ref().unwrap().mailbox_stats() == (0, 0));
+        // Alice revient et renvoie, faute de confirmation : pas de doublon.
+        let mut a = restart(a);
+        until(&mut [&mut a, &mut b, &mut c], "confirmation", |s| !s[0].p.contacts[0].dm.iter().any(|m| m.pending));
+        assert_eq!(heard(&b, "à ton retour"), 1);
+    }
+
+    /// Un message écrit sans personne en face survit à la fermeture de Voile.
+    #[test]
+    fn unsent_messages_survive_a_restart() {
+        let (mut a, mut b) = (person("Alice"), person("Bob"));
+        befriend(&mut a, &mut b);
+        b.net.as_ref().unwrap().shutdown();
+        until(&mut [&mut a], "Bob parti", |s| s[0].online.is_empty());
+        say(&mut a, 0, "ne me perds pas");
+        let mut a = restart(a);
+        let mut b = restart(b);
+        until(&mut [&mut a, &mut b], "message reçu", |s| heard(s[1], "ne me perds pas") == 1);
+    }
+
+    fn post(s: &mut Session, text: &str) {
+        s.view = View::Space(0, 0);
+        s.input = text.into();
+        s.send_current();
+    }
+
+    fn read(s: &Session, text: &str) -> bool {
+        s.p.spaces.iter().any(|sp| sp.channels.iter().any(|c| c.messages.iter().any(|m| m.text == text)))
+    }
+
+    #[test]
+    fn spaces_are_separate_and_members_can_be_excluded() {
+        let (mut a, mut b, mut c) = (person("Alice"), person("Bob"), person("Chloé"));
+        befriend(&mut a, &mut b);
+        a.create_space("Atelier");
+        let invite = a.invite_code(0);
+        std::thread::sleep(Duration::from_millis(200));
+        b.join_space(&invite).unwrap();
+        c.join_space(&invite).unwrap();
+        until(&mut [&mut a, &mut b, &mut c], "tout le monde est là", |s| {
+            let id = s[0].p.spaces[0].id.clone();
+            s[0].p.spaces[0].members.len() == 3 && s[0].online.keys().filter(|k| s[0].peer_in_space(k, &id)).count() == 2
+                && s[1..].iter().all(|x| x.online.keys().any(|k| x.peer_in_space(k, &id)))
+        });
+        // Dans l'espace, Bob n'est pas le Bob que connaît Alice en privé.
+        let bob_space = b.id_of(&b.p.spaces[0].me).me.clone();
+        assert_ne!(bob_space, a.p.contacts[0].key);
+        assert_eq!(a.p.contacts.len(), 1);
+        post(&mut a, "bienvenue");
+        until(&mut [&mut a, &mut b, &mut c], "message d'espace", |s| read(s[1], "bienvenue") && read(s[2], "bienvenue"));
+        // Alice exclut Chloé : clé changée, Bob suit, Chloé ne reçoit plus rien.
+        let chloe = c.id_of(&c.p.spaces[0].me).me.clone();
+        let old = a.p.spaces[0].id.clone();
+        a.renew_space(0, Some(&chloe));
+        until(&mut [&mut a, &mut b, &mut c], "nouvelle clé", |s| {
+            let id = s[0].p.spaces[0].id.clone();
+            id != old && s[1].p.spaces[0].id == id && s[0].online.keys().any(|k| s[0].peer_in_space(k, &id))
+        });
+        assert_eq!(c.p.spaces[0].id, old);
+        post(&mut a, "entre nous");
+        until(&mut [&mut a, &mut b, &mut c], "message après exclusion", |s| read(s[1], "entre nous"));
+        // Chloé insiste avec une identité neuve et l'ancienne invitation : toujours rien.
+        c.leave_space(0);
+        c.join_space(&invite).unwrap();
+        post(&mut c, "je suis revenue");
+        post(&mut a, "toujours entre nous");
+        let end = Instant::now() + Duration::from_secs(2);
+        until(&mut [&mut a, &mut b, &mut c], "retour de Chloé", |s| Instant::now() > end && read(s[1], "toujours entre nous"));
+        assert!(!read(&c, "entre nous") && !read(&c, "toujours entre nous") && !read(&a, "je suis revenue"));
+        assert_eq!(a.p.spaces[0].members.len(), 2);
+    }
 }

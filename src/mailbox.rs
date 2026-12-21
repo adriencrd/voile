@@ -154,6 +154,14 @@ pub fn open(
 #[derive(Default, Serialize, Deserialize)]
 pub struct Mailbox {
     boxes: HashMap<String, VecDeque<(i64, String)>>,
+    /// À enregistrer.
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+/// Référence d'une enveloppe, pour confirmer sa réception.
+pub fn blob_id(blob: &str) -> String {
+    crypto::hex(&<Sha256 as sha2::Digest>::digest(blob.as_bytes())[..16])
 }
 
 impl Mailbox {
@@ -191,13 +199,26 @@ impl Mailbox {
             b.pop_front();
         }
         b.push_back((now, blob));
+        self.dirty = true;
         true
     }
 
-    /// Remet tout le courrier de `who` et le retire de la boîte.
-    pub fn take(&mut self, who: &str) -> Vec<String> {
+    /// Tout le courrier de `who`. Il reste dans la boîte jusqu'à `confirm`.
+    pub fn pending(&mut self, who: &str) -> Vec<String> {
         self.purge(chrono::Utc::now().timestamp());
-        self.boxes.remove(who).map(|b| b.into_iter().map(|(_, x)| x).collect()).unwrap_or_default()
+        self.boxes.get(who).map(|b| b.iter().map(|(_, x)| x.clone()).collect()).unwrap_or_default()
+    }
+
+    /// `who` a bien reçu ces enveloppes : elles sont effacées.
+    pub fn confirm(&mut self, who: &str, ids: &[String]) {
+        if let Some(b) = self.boxes.get_mut(who) {
+            let before = b.len();
+            b.retain(|(_, x)| !ids.contains(&blob_id(x)));
+            self.dirty |= b.len() != before;
+            if b.is_empty() {
+                self.boxes.remove(who);
+            }
+        }
     }
 }
 
@@ -233,7 +254,11 @@ mod tests {
             assert!(m.deposit(&to, format!("blob{i}")));
         }
         assert_eq!(m.total(), MAX_PER_RECIPIENT);
-        assert_eq!(m.take(&to).len(), MAX_PER_RECIPIENT);
+        let got = m.pending(&to);
+        assert_eq!(got.len(), MAX_PER_RECIPIENT);
+        // Rien n'est effacé avant la confirmation.
+        assert_eq!(m.total(), MAX_PER_RECIPIENT);
+        m.confirm(&to, &got.iter().map(|b| blob_id(b)).collect::<Vec<_>>());
         assert_eq!(m.total(), 0);
     }
 }
