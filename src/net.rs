@@ -672,7 +672,8 @@ impl Net {
         });
     }
 
-    pub fn port(&self) -> Option<u16> {
+    #[cfg(test)]
+    fn port(&self) -> Option<u16> {
         *self.port.lock().unwrap()
     }
 
@@ -1731,6 +1732,53 @@ mod tests {
         eprintln!("lettre relevée par Tor en {:?}", t3.elapsed());
         host.shutdown();
         guest.shutdown();
+    }
+
+    /// Boîte autonome lancée à part (`VOILE_BOITE` = son code) : adresse réservée, dépôt, relève par Tor.
+    #[test]
+    #[ignore]
+    fn standalone_box_over_tor() {
+        let Ok(relay) = std::env::var("VOILE_BOITE") else { return };
+        let routes = Routes { listen: None, proxy: String::new(), iroh: None, tor: Some(TorDir::Temporary), tor_only: true };
+        let u = LocalId::random();
+        let (n, rx) = Net::open(LocalId::random(), Default::default(), None, routes, vec![]);
+        let t0 = Instant::now();
+        let late = || assert!(t0.elapsed() < Duration::from_secs(280), "délai dépassé");
+        let addr = loop {
+            late();
+            n.new_box_addr(relay.clone(), u.me.clone());
+            let a = wait_for(&rx, 280, |e| match e {
+                NetEvent::BoxAddr { addr, .. } => Some(addr),
+                _ => None,
+            });
+            if let Some(a) = a {
+                break a;
+            }
+        };
+        assert_ne!(addr, relay);
+        eprintln!("adresse réservée en {:?}", t0.elapsed());
+        loop {
+            late();
+            n.deposit(vec![addr.clone()], u.me.clone(), "enveloppe".into(), "x".into());
+            if wait_for(&rx, 280, |e| match e {
+                NetEvent::Deposited { ok, .. } => Some(ok),
+                _ => None,
+            }) {
+                break;
+            }
+        }
+        eprintln!("lettre déposée en {:?}", t0.elapsed());
+        n.set_ids(vec![IdSpec { id: u.clone(), allow: Allow::Mail, publish: false, fetch: Some(addr) }]);
+        loop {
+            late();
+            n.fetch_mail();
+            if let Ok(NetEvent::Mail { blobs, .. }) = rx.recv_timeout(Duration::from_secs(1)) {
+                assert_eq!(blobs, vec!["enveloppe".to_string()]);
+                break;
+            }
+        }
+        eprintln!("lettre relevée en {:?}", t0.elapsed());
+        n.shutdown();
     }
 
     /// A dépose un message pour B absent ; B se connecte plus tard et le relève.

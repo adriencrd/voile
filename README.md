@@ -26,20 +26,29 @@ Voile n'a pas de serveur à lui. **Les messages vont d'un ordinateur à l'autre,
 
 | | Messagerie avec serveur central | Voile |
 |---|---|---|
-| **Votre identité** | Un compte, souvent lié à un e-mail ou un numéro | Une clé créée sur votre ordinateur |
+| **Votre identité** | Un compte, souvent lié à un e-mail ou un numéro | Une clé différente pour chaque contact, créée sur votre ordinateur |
 | **Vos messages** | Enregistrés sur des serveurs | Chez vous et chez vos destinataires |
 | **Mot de passe oublié** | L'entreprise vous aide | Personne ne peut vous aider |
 
 ## Comment ça marche
 
-### 1. Votre identité est une clé
+### 1. Une identité différente pour chaque contact
 
-Au premier lancement, votre ordinateur crée une **clé secrète**, qui ne le quitte jamais. Il en tire un **code ami**, que vous pouvez donner.
+Voile n'a ni compte, ni numéro, ni identifiant unique. Chaque fois que vous invitez quelqu'un, votre ordinateur crée une **identité neuve, réservée à cette personne**.
 
-- Le **code ami** ressemble à une adresse : il sert à vous trouver et à vérifier que c'est bien vous.
-- La **clé secrète** ressemble à votre signature : elle seule permet de parler en votre nom.
+```mermaid
+flowchart LR
+    V["Vous"] --- I1["Identité 1<br/>et son adresse Tor"] --- A["Camille"]
+    V --- I2["Identité 2<br/>et son adresse Tor"] --- B["Sacha"]
+    V --- I3["Identité 3<br/>et son adresse Tor"] --- C["L'espace « Atelier »"]
+```
 
-La clé secrète est rangée dans un **coffre chiffré** sur votre disque, ouvert par votre phrase secrète.
+- La **clé secrète** de chaque identité ne quitte jamais votre ordinateur. Elle est rangée dans un **coffre chiffré**, ouvert par votre phrase secrète.
+- Le **code ami** sert à vous trouver et à vérifier que c'est bien vous. Il ne marche **qu'une fois** : le premier qui l'utilise devient le contact, et le code ne sert plus à personne d'autre.
+- **Vos contacts ne peuvent pas vous reconnaître en comparant leurs codes.** Clés, adresse Tor et boîte aux lettres : tout est différent.
+- **Supprimer un contact détruit son identité.** Son adresse n'existe plus : il ne peut plus jamais vous joindre.
+
+Le pseudonyme et la photo, eux, sont les mêmes partout, sauf si vous cochez **Incognito** : cette personne voit alors un pseudonyme au hasard, sans photo ni description.
 
 ### 2. Vous vous connectez à un ami
 
@@ -52,7 +61,7 @@ flowchart LR
     A["Votre ordinateur<br/>chiffre"] --> T1["1er relais Tor<br/>voit votre adresse IP,<br/>pas votre ami"] --> T2["Relais suivants<br/>ne voient ni l'un<br/>ni l'autre"] --> B["Ordinateur de votre ami<br/>déchiffre"]
 ```
 
-Votre code ami **est** votre adresse Tor : il n'y a rien d'autre à échanger ni à régler.
+Le code ami **est** une adresse Tor : il n'y a rien d'autre à échanger ni à régler.
 Avant le premier message, les deux ordinateurs se prouvent leur identité, puis fabriquent ensemble une clé que personne d'autre ne connaît.
 
 ### Le mode anonyme
@@ -83,7 +92,7 @@ Les appels, la caméra et le partage d'écran passent par la même connexion chi
 
 ### 4. Votre ami est absent
 
-L'enveloppe attend chez un ou plusieurs de vos contacts connectés, qui servent de **boîtes aux lettres**. Comme un facteur, chacun voit à qui elle est destinée, mais ne peut pas l'ouvrir.
+Votre ami vous a indiqué d'avance où déposer son courrier : chez l'un de **ses** contacts, qui lui sert de **boîte aux lettres**. Vous ne savez pas chez qui, et cette personne ne sait pas que la lettre vient de vous.
 
 ```mermaid
 sequenceDiagram
@@ -99,7 +108,7 @@ sequenceDiagram
 
 #### Pourquoi l'enveloppe est scellée
 
-Votre message passe par l'ordinateur de quelqu'un d'autre : un contact, un membre d'un espace, ou une boîte aux lettres que vous ne connaissez pas.
+Votre message passe par l'ordinateur de quelqu'un d'autre : un contact de votre ami, un membre d'un espace, ou une boîte aux lettres autonome.
 Cette personne doit pouvoir le garder et le remettre, **sans jamais pouvoir le lire ni le modifier**.
 
 #### Pourquoi personne d'autre que votre ami ne peut l'ouvrir
@@ -110,13 +119,13 @@ Le code ami de votre ami fonctionne comme un **cadenas ouvert** : tout le monde 
 |---|---|
 | **Deux cadenas à la fois** (X25519 et ML-KEM-768) | Il faudrait casser les deux, dont un conçu pour résister aux ordinateurs quantiques. |
 | **Un cadenas neuf par enveloppe** | Deux enveloppes ne se ressemblent jamais, même pour un message identique. |
-| **L'expéditeur est écrit à l'intérieur** | La boîte aux lettres ne sait pas qui a envoyé l'enveloppe. |
+| **L'expéditeur est écrit à l'intérieur**, et la lettre est déposée sous une identité jetable | La boîte aux lettres ne sait pas qui a envoyé l'enveloppe. |
 | **Votre signature est à l'intérieur** | Personne ne peut fabriquer une fausse enveloppe en votre nom. |
 | **Un sceau sur le contenu** (XChaCha20-Poly1305) | La moindre modification est repérée, et l'enveloppe est rejetée. |
 | **La taille est arrondie** au multiple de 512 octets | La taille en dit moins sur le contenu. |
 | **Seul le destinataire peut la retirer** | La boîte ne remet le courrier qu'à celui qui prouve, en se connectant, qu'il détient la clé secrète. |
 
-La boîte aux lettres voit seulement **à qui** l'enveloppe est destinée, **quand** elle a été déposée et sa **taille arrondie**.
+La boîte aux lettres voit seulement **la clé du destinataire** (celle qu'il réserve à son correspondant, pas celle qu'elle connaît), **quand** elle a été déposée et sa **taille arrondie**.
 
 Il faut avoir déjà été connecté une fois à cet ami : c'est à ce moment que Voile reçoit son cadenas post-quantique.
 
@@ -144,9 +153,10 @@ Ces durées sont des ordres de grandeur. Elles supposent qu'aucune faiblesse n'e
 
 - **L'enveloppe reste scellée pour toujours.** Le temps ne l'ouvre pas, et rien n'expire qui la rendrait lisible : seul votre ami peut l'ouvrir.
 - **Elle est gardée 7 jours au plus**, puis effacée. Une semaine laisse à votre ami le temps de revenir, sans que les boîtes accumulent du courrier indéfiniment.
-- **Elle est effacée dès qu'elle est remise.**
+- **Elle est effacée une fois sa réception confirmée**, jamais avant : une connexion coupée ne la perd pas.
 - **Les boîtes ont des limites :** 12 Mo par enveloppe, 200 enveloppes par destinataire, les plus anciennes partant en premier, et 256 Mo au total.
-- **Elle est perdue si tous ceux qui la gardent ferment Voile**, car les boîtes intégrées à l'application gardent tout en mémoire. Une [boîte aux lettres autonome](#héberger-une-boîte-aux-lettres) évite ce problème.
+- **Fermer Voile ne la perd pas.** Elle est gardée sur le disque, chiffrée une seconde fois. Mais celui qui la garde doit être connecté pour la recevoir et la remettre : une [boîte aux lettres autonome](#héberger-une-boîte-aux-lettres) est plus sûre.
+- **Votre message n'est jamais oublié.** Tant que votre ami n'a pas confirmé, Voile le garde et le renvoie.
 
 Une limite à connaître : l'enveloppe n'a pas de clé jetable du côté de votre ami. Si sa clé secrète était volée un jour, quelqu'un qui aurait copié l'enveloppe pourrait l'ouvrir, même après les 7 jours.
 
@@ -175,10 +185,13 @@ Les algorithmes utilisés sont des standards reconnus.
 |---|:---:|:---:|:---:|
 | **Votre destinataire** | Oui | Non | Oui |
 | **Les membres d'un espace** | Oui, ceux de l'espace | Non | Oui, dans l'espace |
-| **Une boîte aux lettres** | Non | Non | Oui, pour ce qu'elle garde |
+| **Une boîte aux lettres** | Non | Non | Elle sait qu'un de ses contacts reçoit du courrier, pas de qui |
+| **Deux contacts qui comparent** | Non | Non | Non : ils voient deux identités sans lien ¹ |
 | **Les relais Tor** | Non | Le premier seulement | Non |
 | **Votre fournisseur Internet** | Non | Oui | Non : il voit seulement que vous utilisez Tor |
 | **Le relais iroh** *(mode anonyme coupé)* | Non | Oui | Oui |
+
+¹ Sauf s'ils voient le même pseudonyme ou la même photo : cochez **Incognito** pour l'éviter. Votre présence en ligne aux mêmes heures reste aussi un indice.
 
 ### Et si…
 
@@ -188,9 +201,9 @@ Les algorithmes utilisés sont des standards reconnus.
 | **Quelqu'un se fait passer pour votre ami** | Le code ami contient l'empreinte de ses clés. Si elles ne correspondent pas, la connexion est refusée. |
 | **On vous donne un faux code ami** | Voile ne peut pas le deviner. Comparer le **numéro de sécurité** de vive voix le révèle. |
 | **On vole votre ordinateur éteint ou verrouillé dans Voile** | Le coffre est chiffré. Chaque essai de phrase secrète est volontairement lent. |
-| **On vole votre clé secrète** | On peut se faire passer pour vous et ouvrir les enveloppes pour absents interceptées. Les discussions en direct déjà passées restent illisibles. |
+| **On vole l'une de vos clés secrètes** | On peut se faire passer pour vous auprès de ce contact seulement, et ouvrir les enveloppes pour absents interceptées. Les discussions en direct déjà passées restent illisibles. |
 | **Un ordinateur quantique apparaît** | Chaque protection combine un algorithme classique et un algorithme conçu pour y résister. |
-| **Quelqu'un a votre code ami** | Il peut savoir si vous êtes en ligne, mais pas où vous êtes. |
+| **Quelqu'un intercepte un code ami** | S'il l'utilise avant votre ami, votre ami ne pourra pas s'en servir : supprimez ce contact et créez un autre code. Une fois utilisé, le code ne vaut plus rien. |
 | **Quelqu'un vous harcèle** | Bloquez-le : ses connexions sont refusées et ses messages masqués. |
 
 ### Comment la connexion est protégée
@@ -231,13 +244,17 @@ sequenceDiagram
 
 ### Les limites à connaître
 
-- **Une invitation ouvre l'espace.** Toute personne qui a le code peut entrer, et on ne peut pas exclure un membre.
+- **Une invitation ouvre l'espace.** Toute personne qui a le code peut entrer. Son créateur peut **exclure un membre** ou **renouveler l'invitation** : l'espace change alors de clé secrète, et les anciens codes ne marchent plus.
+- **La présence peut trahir.** Deux contacts qui se parlent peuvent remarquer que vous vous connectez et partez aux mêmes heures.
+- **Vos boîtes aux lettres sont tenues par vos contacts.** Si un contact et celui qui garde ses lettres pour vous se liguent, ils peuvent comprendre qu'ils parlent à la même personne. Une boîte autonome à vous l'évite.
+- **Chaque identité est une adresse Tor à mettre en ligne.** Avec beaucoup de contacts, Voile met quelques minutes à être joignable par tous après le démarrage.
+- **Les anciens contacts gardent l'ancienne identité commune.** Pour les séparer, échangez un nouveau code.
 - **Les messages éphémères reposent sur la confiance.** Un contact peut photographier son écran.
 - **Le bouton panique efface le coffre**, mais un SSD peut garder des traces de l'ancien fichier, qui restent chiffrées.
-- **Couper le mode anonyme ouvre un port.** L'option « Accepter aussi les connexions par adresse » écoute alors sur toutes les interfaces réseau.
+- **Les connexions par adresse ouvrent un port.** L'option est désactivée par défaut, et ne marche que mode anonyme coupé. Elle utilise l'identité commune.
 - **Tor n'est pas magique.** Quelqu'un qui surveille à la fois votre connexion et celle de votre ami pourrait rapprocher les horaires.
 - **Les appels par Tor sont un peu décalés.** Coupez le mode anonyme pour un appel plus fluide, en sachant ce que cela révèle.
-- **L'historique n'est pas gardé par défaut.** Les messages disparaissent à la fermeture, y compris ceux qui attendaient encore de partir.
+- **L'historique n'est pas gardé par défaut.** Les messages disparaissent à la fermeture, sauf vos messages privés qui ne sont pas encore arrivés.
 
 ### Selon votre système
 
@@ -269,9 +286,9 @@ Il sert aux adresses `ip:port` ; les codes amis passent toujours par le Tor de V
 
 | Votre statut | Le profil d'un contact |
 |:---:|:---:|
-| <img src="docs/captures/statut.png" alt="Menu du statut : en ligne, inactif, ne pas déranger, invisible"> | <img src="docs/captures/contact.png" alt="Profil d'un contact avec son empreinte et les boutons Message, Appeler et Bloquer"> |
-| **Votre profil** | **Les réglages de confidentialité** |
-| <img src="docs/captures/profil.png" alt="Modification de la photo, du pseudonyme et de la bannière"> | <img src="docs/captures/reglages.png" alt="Réglages : historique, protection de l'écran, verrouillage, adresse IP et proxy"> |
+| <img src="docs/captures/statut.png" alt="Menu du statut : en ligne, inactif, ne pas déranger, invisible"> | <img src="docs/captures/contact.png" alt="Profil d'un contact : identité réservée, incognito, bloquer, supprimer"> |
+| **Inviter un ami** | **Les réglages de confidentialité** |
+| <img src="docs/captures/amis.png" alt="Codes amis à usage unique, un par personne"> | <img src="docs/captures/reglages.png" alt="Réglages : historique, protection de l'écran, verrouillage, adresse IP et proxy"> |
 
 *Captures prises en mode démonstration, avec des personnes fictives.*
 
@@ -283,7 +300,7 @@ Il sert aux adresses `ip:port` ; les codes amis passent toujours par le Tor de V
 | 📎 **Partager** | Images, messages vocaux de 5 minutes au plus, fichiers de 8 Mo au plus |
 | 📞 **S'appeler** | Voix, caméra et partage d'écran, détection de la voix ou appuyer pour parler |
 | 📮 **Écrire aux absents** | Les messages attendent, scellés, chez d'autres utilisateurs pendant 7 jours au plus |
-| 🕶️ **Rester discret** | Adresse IP cachée à vos contacts, position GPS retirée des images, fenêtre masquée dans les captures d'écran |
+| 🕶️ **Rester discret** | Une identité par contact, mode incognito, adresse IP cachée par Tor, position GPS retirée des images, fenêtre masquée dans les captures d'écran |
 | 🔒 **Se protéger** | Coffre chiffré, verrouillage automatique, blocage, bouton panique qui efface tout |
 
 ## Démarrer
@@ -303,7 +320,7 @@ Pour un simple essai, choisissez **Session éphémère** : rien n'est enregistr�
 
 ### 3. Ajouter un ami
 
-1. Cliquez sur votre nom, en bas à gauche, puis sur **Copier mon code ami** et envoyez-le à votre ami.
+1. Dans **Amis › Ajouter un ami**, cliquez sur **Créer un code** et envoyez-le à votre ami. Un code par personne.
 2. Votre ami le colle dans **Amis › Ajouter un ami**. Voile vous connecte, même derrière une box Internet.
 3. Comparez votre **numéro de sécurité** de vive voix. S'il est identique, personne ne s'est interposé.
 
@@ -440,10 +457,10 @@ flowchart TD
 
 ### Héberger une boîte aux lettres
 
-Un ordinateur toujours allumé peut garder les messages des absents, sans fenêtre. Le code affiché est à coller dans les réglages de Voile.
+Un ordinateur toujours allumé peut garder votre courrier, sans fenêtre et sans ouvrir de port : tout passe par Tor. Le code affiché est à coller dans les réglages de Voile. Ne le donnez à personne : Voile crée lui-même une adresse différente pour chaque contact.
 
 ```bash
-cargo run --release -- --boite-aux-lettres 47900
+cargo run --release -- --boite-aux-lettres
 ```
 
 ---

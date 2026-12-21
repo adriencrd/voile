@@ -392,3 +392,19 @@ fn wipe_file(path: PathBuf) {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un coffre d'avant les identités par contact s'ouvre toujours, sur l'identité commune.
+    #[test]
+    fn older_vaults_still_open() {
+        let old = r#"{"secret":"ab","name":"Lynx","contacts":[{"key":"k","name":"Hibou","addr":"k","verified":true}],
+            "spaces":[{"id":"s","name":"Atelier","owner":"k","channels":[{"name":"général"}],"members":{"k":"Hibou"},"host":"k"}],
+            "settings":{"keep_history":false,"listen":true,"port":47800,"proxy":"","public_addr":"","timer_secs":0}}"#;
+        let p: Profile = serde_json::from_str(old).unwrap();
+        assert!(p.contacts[0].me.is_empty() && p.spaces[0].me.is_empty());
+        assert!(p.contacts[0].verified && p.settings.tor && p.invites.is_empty());
+    }
+}
