@@ -97,9 +97,58 @@ sequenceDiagram
     Note over B: Ouvre et vérifie la signature
 ```
 
-- Il faut avoir déjà été connecté une fois à cet ami.
-- L'enveloppe est gardée 7 jours au plus.
-- Elle est perdue si tous ceux qui la gardent ferment Voile. Une [boîte aux lettres autonome](#héberger-une-boîte-aux-lettres) évite ce problème.
+#### Pourquoi l'enveloppe est scellée
+
+Votre message passe par l'ordinateur de quelqu'un d'autre : un contact, un membre d'un espace, ou une boîte aux lettres que vous ne connaissez pas.
+Cette personne doit pouvoir le garder et le remettre, **sans jamais pouvoir le lire ni le modifier**.
+
+#### Pourquoi personne d'autre que votre ami ne peut l'ouvrir
+
+Le code ami de votre ami fonctionne comme un **cadenas ouvert** : tout le monde peut s'en servir pour fermer une enveloppe, mais seule sa **clé secrète**, qui ne quitte jamais son ordinateur, peut l'ouvrir.
+
+| Protection | Ce qu'elle empêche |
+|---|---|
+| **Deux cadenas à la fois** (X25519 et ML-KEM-768) | Il faudrait casser les deux, dont un conçu pour résister aux ordinateurs quantiques. |
+| **Un cadenas neuf par enveloppe** | Deux enveloppes ne se ressemblent jamais, même pour un message identique. |
+| **L'expéditeur est écrit à l'intérieur** | La boîte aux lettres ne sait pas qui a envoyé l'enveloppe. |
+| **Votre signature est à l'intérieur** | Personne ne peut fabriquer une fausse enveloppe en votre nom. |
+| **Un sceau sur le contenu** (XChaCha20-Poly1305) | La moindre modification est repérée, et l'enveloppe est rejetée. |
+| **La taille est arrondie** au multiple de 512 octets | La taille en dit moins sur le contenu. |
+| **Seul le destinataire peut la retirer** | La boîte ne remet le courrier qu'à celui qui prouve, en se connectant, qu'il détient la clé secrète. |
+
+La boîte aux lettres voit seulement **à qui** l'enveloppe est destinée, **quand** elle a été déposée et sa **taille arrondie**.
+
+Il faut avoir déjà été connecté une fois à cet ami : c'est à ce moment que Voile reçoit son cadenas post-quantique.
+
+#### Combien de temps faudrait-il pour la forcer ?
+
+Sans la clé secrète, il faudrait essayer un nombre de combinaisons qui s'écrit avec **39 chiffres**.
+
+| Qui essaie | Temps estimé |
+|---|---|
+| Un ordinateur ordinaire | Des milliards de milliards de fois l'âge de l'Univers |
+| Une puissance de calcul aussi grande que tout le réseau Bitcoin réuni | Environ 10 milliards d'années, à peu près l'âge de l'Univers |
+| Un futur ordinateur quantique assez puissant | Il pourrait casser le premier cadenas (X25519), mais pas le second (ML-KEM-768). L'enveloppe reste fermée. |
+
+Ces durées sont des ordres de grandeur. Elles supposent qu'aucune faiblesse n'est découverte dans ces algorithmes, qui sont des standards publics, étudiés depuis des années.
+
+**En pratique, personne n'essaie de forcer le cadenas.** Les vrais risques sont ailleurs :
+
+| Point faible | Ce qu'il faut faire |
+|---|---|
+| **Une phrase secrète facile à deviner** protège mal le coffre qui contient votre clé. Chaque essai est volontairement lent, mais un mot de passe courant peut tomber en quelques heures. | Choisissez au moins 6 mots tirés au hasard : il faudrait alors des millions d'années, même avec beaucoup d'ordinateurs. |
+| **Un ordinateur piraté** voit ce que vous voyez. | Gardez votre système à jour. |
+| **Un faux code ami** fait sceller l'enveloppe pour la mauvaise personne. | Comparez le numéro de sécurité de vive voix. |
+
+#### Combien de temps est-elle gardée ?
+
+- **L'enveloppe reste scellée pour toujours.** Le temps ne l'ouvre pas, et rien n'expire qui la rendrait lisible : seul votre ami peut l'ouvrir.
+- **Elle est gardée 7 jours au plus**, puis effacée. Une semaine laisse à votre ami le temps de revenir, sans que les boîtes accumulent du courrier indéfiniment.
+- **Elle est effacée dès qu'elle est remise.**
+- **Les boîtes ont des limites :** 12 Mo par enveloppe, 200 enveloppes par destinataire, les plus anciennes partant en premier, et 256 Mo au total.
+- **Elle est perdue si tous ceux qui la gardent ferment Voile**, car les boîtes intégrées à l'application gardent tout en mémoire. Une [boîte aux lettres autonome](#héberger-une-boîte-aux-lettres) évite ce problème.
+
+Une limite à connaître : l'enveloppe n'a pas de clé jetable du côté de votre ami. Si sa clé secrète était volée un jour, quelqu'un qui aurait copié l'enveloppe pourrait l'ouvrir, même après les 7 jours.
 
 ### 5. Vous discutez en groupe
 
